@@ -1,0 +1,18 @@
+# Build outputs / release packages (attach to GitHub Releases, not the repo)
+*.exe
+*.7z
+*.zip
+wails-app/build/bin/
+
+# Runtime data
+scan-cache.bin
+bin/
+manifest*.csv
+待刪除_*/
+
+# Dependencies / caches
+node_modules/
+frontend/dist/
+wails-app/frontend/dist/
+__pycache__/
+archive/

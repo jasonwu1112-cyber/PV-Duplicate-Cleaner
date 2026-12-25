@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>PV Duplicate Cleaner v3.1.4</title>
+<link rel="stylesheet" href="./style.css"/>
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="logo">PV Duplicate <span>Cleaner</span></div>
+    <nav class="nav">
+      <button data-view="dashboard" class="active"><span class="ico">▦</span><span data-i18n="nav_dashboard">總覽</span></button>
+      <button data-view="scan"><span class="ico">▶</span><span data-i18n="nav_scan">開始掃描</span></button>
+      <button data-view="photos"><span class="ico">🖼</span><span data-i18n="nav_photos">照片</span></button>
+      <button data-view="videos"><span class="ico">🎬</span><span data-i18n="nav_videos">影片</span></button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="side-settings">
+      <h3 data-i18n="nav_settings">參數</h3>
+      <div><span class="k" data-i18n="setting_theme">主題</span><span id="ssTheme">深色</span></div>
+      <div><span class="k" data-i18n="setting_min_sim">最低相似度</span><span id="ssMinSim">≥ 97%</span></div>
+      <div><span class="k" data-i18n="setting_video">掃描範圍</span><span id="ssVideo">全部</span></div>
+      <div><span class="k" data-i18n="setting_eco">省資源模式</span><span id="ssEco">否</span></div>
+      <div><span class="k" data-i18n="setting_after">完成後</span><span id="ssAfter">保持喚醒</span></div>
+      <div><span class="k" data-i18n="setting_cache">快取</span><span id="ssCache">開</span></div>
+      <div><span class="k" data-i18n="setting_clip">片段偵測</span><span id="ssClip">開</span></div>
+      <div><span class="k" data-i18n="setting_ref">保護區</span><span id="ssRef">0</span></div>
+      <div><span class="k" data-i18n="setting_ffmpeg">ffmpeg</span><span id="ssFfmpeg">—</span></div>
+      <div><span class="k" data-i18n="setting_lang">語言</span><span id="ssLang">中文</span></div>
+    </div>
+    <div class="ver">v3.1.4<br/>By Jason Wu</div>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <h1 id="viewTitle">PV Duplicate Cleaner</h1>
+      <button class="btn small" id="themeBtn" title="Light / Dark">🌙</button>
+      <button class="btn small" id="langBtn" title="中文 / EN">中 / EN</button>
+    </div>
+
+    <div class="content" id="content">
+      <!-- scan controls -->
+      <div class="row">
+        <input type="text" id="folderInput" data-i18n-ph="folder_ph" placeholder="請選擇要掃描的資料夾…"/>
+        <button class="btn" id="browseBtn" data-i18n="browse">選擇資料夾</button>
+        <button class="btn primary" id="scanBtn" data-i18n="start_ai">開始 AI 掃描</button>
+        <button class="btn danger" id="stopBtn" data-i18n="stop" disabled>停止</button>
+      </div>
+
+      <div class="row">
+        <label data-i18n="min_sim">最低相似度</label>
+        <select id="minSim">
+          <option value="90">90%</option>
+          <option value="95">95%</option>
+          <option value="97" selected>97%</option>
+          <option value="99">99%</option>
+          <option value="100">100%</option>
+        </select>
+        <select id="scanMode">
+          <option value="all" data-i18n="scan_all">全部（照片＋影片）</option>
+          <option value="photo" data-i18n="scan_photo">只掃照片</option>
+          <option value="video" data-i18n="scan_video">只掃影片</option>
+        </select>
+        <label class="check"><input type="checkbox" id="ecoMode"/> <span data-i18n="eco">省資源模式</span></label>
+        <span id="modeBadge" class="mode-badge" style="display:none"></span>
+        <label data-i18n="after_action">完成後</label>
+        <select id="afterAction" class="compact-select">
+          <option value="awake" data-i18n="after_awake_short" title="作業中不睡眠，完成回 idle">保持喚醒</option>
+          <option value="sleep" data-i18n="after_sleep_short" title="完成後倒數睡眠，可取消">睡眠</option>
+          <option value="none" data-i18n="after_none_short" title="不防睡眠">不動作</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <label class="check"><input type="checkbox" id="cacheMode" checked/> <span data-i18n="cache_on">快取加速重掃</span></label>
+        <label class="check"><input type="checkbox" id="clipMode" checked/> <span data-i18n="clip_on">片段偵測</span></label>
+        <button class="btn small" id="clearCacheBtn" data-i18n="clear_cache">清除快取</button>
+        <button class="btn small" id="addRefBtn" data-i18n="add_ref">新增保護資料夾</button>
+        <span id="refList" style="color:var(--secondary);font-size:13px"></span>
+      </div>
+
+      <div class="row">
+        <span id="ffmpegStatus" class="ffmpeg-bad">ffmpeg：檢查中…</span>
+        <button class="btn small" id="ffmpegInstallBtn" data-i18n="install_ffmpeg">安裝 ffmpeg</button>
+        <button class="btn small" id="ffmpegTestBtn" data-i18n="ffmpeg_selftest">自我檢測</button>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress"><div id="progressBar"></div></div>
+        <div class="status-row">
+          <div class="status" id="statusText" data-i18n="choose_first">請先選擇資料夾，再按開始 AI 掃描。</div>
+          <div class="elapsed" id="elapsedText"></div>
+        </div>
+      </div>
+
+      <div class="cards" id="summaryCards" style="display:none">
+        <div class="card"><div class="num" id="sumTotal">0</div><div class="lbl" data-i18n="sum_total">檔案</div></div>
+        <div class="card"><div class="num" id="sumGroups">0</div><div class="lbl" data-i18n="sum_groups">重複群組</div></div>
+        <div class="card"><div class="num" id="sumCands">0</div><div class="lbl" data-i18n="sum_cands">可刪除候選</div></div>
+        <div class="card"><div class="num" id="sumSaved">0</div><div class="lbl" data-i18n="sum_saved">可省空間</div></div>
+        <div class="card"><div class="num" id="sumElapsed">0</div><div class="lbl" data-i18n="sum_elapsed">分析時間</div></div>
+        <div class="card" id="sumBrokenCard" style="cursor:pointer"><div class="num" id="sumBroken">0</div><div class="lbl" data-i18n="sum_broken">損壞/空檔</div></div>
+      </div>
+
+      <div class="toolbar" id="toolbar" style="display:none">
+        <select id="sortSel">
+          <option value="sim" data-i18n="sort_sim">相似度高 → 低</option>
+          <option value="saved" data-i18n="sort_saved">可省空間大 → 小</option>
+          <option value="size" data-i18n="sort_size">組內張數多 → 少</option>
+          <option value="name" data-i18n="sort_name">檔名 A → Z</option>
+        </select>
+        <button class="pill active" data-filter="all" data-i18n="filter_all">全部</button>
+        <button class="pill" data-filter="100" data-i18n="filter_100">100% 完全相同</button>
+        <button class="pill" data-filter="97-99" data-i18n="filter_9799">97–99%</button>
+        <button class="pill" data-filter="90-97" data-i18n="filter_9097">90–97%</button>
+        <button class="pill" data-filter="photo" data-i18n="filter_photo">只看照片</button>
+        <button class="pill" data-filter="video" data-i18n="filter_video">只看影片</button>
+        <button class="pill" data-filter="suggested" data-i18n="filter_suggested">建議優先處理</button>
+        <button class="pill" data-filter="noexif" data-i18n="filter_noexif">只看無 EXIF</button>
+        <button class="pill" data-filter="screenshot" data-i18n="filter_screenshot">只看截圖</button>
+        <button class="pill" data-filter="clip" data-i18n="filter_clip">片段組</button>
+        <button class="pill" data-filter="ignored" data-i18n="filter_ignored">已忽略</button>
+      </div>
+
+      <div class="row" id="actionBar" style="display:none">
+        <button class="btn small" id="selectAllBtn" data-i18n="select_all">全選</button>
+        <button class="btn small" id="deselectAllBtn" data-i18n="deselect_all">取消全選</button>
+        <button class="btn small" id="exportBtn" data-i18n="export_csv">匯出 CSV</button>
+        <button class="btn primary" id="moveBtn" data-i18n="move_review">移動到待刪除</button>
+        <button class="btn small" id="openReviewBtn" data-i18n="open_review">開啟待刪除資料夾</button>
+        <button class="btn small" id="undoBtn" data-i18n="undo_move" disabled>還原上一動作</button>
+        <span id="selectedInfo" style="color:var(--secondary);font-size:13px"></span>
+      </div>
+
+      <div id="groups"></div>
+
+    </div>
+  </main>
+</div>
+
+<dialog id="sleepDialog">
+  <h3 data-i18n="sleep_title">即將睡眠</h3>
+  <p id="sleepBody"></p>
+  <div class="dlg-btns">
+    <button class="btn" id="sleepNowBtn" data-i18n="sleep_now">立即睡眠</button>
+    <button class="btn primary" id="sleepCancelBtn" data-i18n="sleep_cancel">取消，保持喚醒</button>
+  </div>
+</dialog>
+
+<dialog id="msgDialog">
+  <h3 id="dlgTitle"></h3>
+  <p id="dlgBody"></p>
+  <div class="dlg-btns"><button class="btn primary" id="dlgOk">OK</button></div>
+</dialog>
+
+<script src="./main.js" type="module"></script>
+</body>
+</html>
