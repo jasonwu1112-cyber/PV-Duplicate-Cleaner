@@ -5,14 +5,15 @@
 
 ## 1. 實作現況
 
-- 主力：**Go + Wails v2**（v2.0 起，v3.0 2026-12-14 全面稽核定版，現行 **v3.1.4**，2026-12-25），原生視窗，exe 約 11.9MB（Wails GUI 上限 13MB）、冷啟動 <1 秒、零 `%TEMP%` 寫入、不開瀏覽器。v3.0 核心行為凍結（相似度分級、時間戳記優先、永不直接刪除、Reference/Ignore/再驗證/manifest、快取、WebView2 LocalAppData 共用不改語意），僅做稽核缺口修復：panic 防護（engine worker/ScanFolder/app goroutine 三層 recover，單檔損壞不拖垮整批）、manifest 寫入失敗可見、掃描 ETA（真實速率推估）、鍵盤 focus-visible、ffmpeg 檢查中標籤 i18n 化。
+- 主力：**Go + Wails v2**（v2.0 起，v3.0 2026-12-14 全面稽核定版，現行 **v3.1.5**，2026-12-25），原生視窗，exe 約 11.9MB（Wails GUI 上限 13MB）、冷啟動 <1 秒、零 `%TEMP%` 寫入、不開瀏覽器。v3.0 核心行為凍結（相似度分級、時間戳記優先、永不直接刪除、Reference/Ignore/再驗證/manifest、快取、WebView2 LocalAppData 共用不改語意），僅做稽核缺口修復：panic 防護（engine worker/ScanFolder/app goroutine 三層 recover，單檔損壞不拖垮整批）、manifest 寫入失敗可見、掃描 ETA（真實速率推估）、鍵盤 focus-visible、ffmpeg 檢查中標籤 i18n 化。
 - v3.1（2026-12-25，Jason 核准 P1+P2，規格 `spec-v3.1.md`，目標安全＞簡潔＞快速、錯誤影響封頂只列組／只報告／預設不勾）：BLAKE3＋MD5 雙寫 exact hash、EXIF 時間＋GPS 同組（≤2s＋≤50m＋phash）、截圖分類篩選、損壞/空檔/錯誤副檔名報告（只報告不移動）、影片片段偵測（chromaprint 音訊指紋＋視覺確認 ≥85%、Clip Offset、預設不勾＋全選不勾；無 chromaprint 自動視覺備援）。AI 語意比對不做（同類工具對照 Czkawka/dupeGuru/VDF 後裁決）。
 - v3.1.1：省資源掃描中動態切換（原只在 StartScan 讀一次）、保持喚醒縮小、Part x/y 階段顯示（Part 1 特徵掃描／Part 2 分組比對／Part 3 片段偵測）。
 - v3.1.2：副本 (1) 優先刪除（見 §2.2）、快取瘦身 codec v5（Small 32×32 4-bit packed、Color 48 raw bytes、gzip BestCompression、magic `PVCACHE3` 舊快取自動重建並 UI 提示；合成 3349 張 75MB→7.44MB）、篩選按鈕顯示組數（11 鈕與可見清單共用 predicate，0 組淡化不隱藏）。
 - v3.1.3：Part 3 卡死修復（配對剪枝粗掃先淘汰、視覺樣本每支只預抽一次 ≤24 幀、每檔硬 timeout 逾時 kill 只報告跳過、ffmpeg 上限 4 程序、逐檔進度＋檔名心跳）與停止無反應修復（停止獨立非同步、立即「停止中…」、cancel kill 進行中 ffmpeg、主程序保持 normal 優先權只降 ffmpeg 子程序、留 2 核給 UI；原整程序 below-normal 餓死 UI）。
 - 系統需求：Windows 11 x86_64/AMD64（arm64 自行編譯）、WebView2 Runtime（Win11 內建）；磁碟 exe 約 12MB＋ffmpeg 約 110MB（選用，`bin/` 可跨版本複製）＋掃描快取。未簽章 exe 首次可能 SmartScreen 提示選「仍要執行」（plain 無混淆不觸發 Chrome 誤判）；本工具不連 Google 帳號，相簿端刪除人工對照。
 - v3.1.4：Part 3 效能修復（真機 28/554 已 13 分 41 秒，v3.1 全程 <10 分）：worker 核心數-2（上限 16，留 2 核 UI，省資源 gate 照常，原上限 4 太低）、指紋解碼上限前 600 秒＋首音軌 mono 11025Hz（600 秒後片段音訊找不到，文件明示）、MD5 相同影片共享一次指紋/樣本、指紋與視覺樣本 Phase A 後立即寫入 scan-cache（codec v6/PVCACHE4，舊快取重建一次）、視覺確認幀 hash 跨配對 memoise、±1 秒重試只在邊界相似度、已是候選的片段跳過 Phase B、進度加 ETA。icon（重疊卡片＋照片＋播放鈕，16–256 ICO）與 VersionInfo（ProductName/FileVersion 3.1.4/CompanyName Jason Wu/Copyright）以 goversioninfo 嵌入主程式與 install-ffmpeg.exe（resource_windows_amd64.syso，go:generate 可重產）。
-- 版本歷程摘要：v1.x Python（退役）→ v2.0 Go+Wails → v2.2 Takeout JSON 日期 → v2.3 保留可改選 → v2.5 防睡眠/分批檢查點 → v2.6 分組效能 → v2.7 時間戳記優先 → v2.8 穩健保存 → v2.8.1 WebView2 快取共用 → v3.0 正式版 → v3.1 片段/GPS/截圖/損壞報告/BLAKE3 → v3.1.1 省資源動態/階段顯示 → v3.1.2 副本優先/快取瘦身/篩選組數 → v3.1.3 Part 3 timeout/停止修復 → v3.1.4 Part 3 效能/icon/版本資訊。
+- v3.1.5：「開啟」按鈕照片/影片靜默失敗修復——rundll32 url.dll,FileProtocolHandler 對含空格/中文路徑失效且錯誤被吞，改 ShellExecuteW（寬字串路徑、錯誤碼回 UI 明示），開啟資料夾同路徑；VersionInfo 同步 3.1.5。
+- 版本歷程摘要：v1.x Python（退役）→ v2.0 Go+Wails → v2.2 Takeout JSON 日期 → v2.3 保留可改選 → v2.5 防睡眠/分批檢查點 → v2.6 分組效能 → v2.7 時間戳記優先 → v2.8 穩健保存 → v2.8.1 WebView2 快取共用 → v3.0 正式版 → v3.1 片段/GPS/截圖/損壞報告/BLAKE3 → v3.1.1 省資源動態/階段顯示 → v3.1.2 副本優先/快取瘦身/篩選組數 → v3.1.3 Part 3 timeout/停止修復 → v3.1.4 Part 3 效能/icon/版本資訊 → v3.1.5 開啟按鈕 ShellExecuteW 修復。
 - 過渡版：Python v1.7.1（tkinter），功能完整但違反準則 10.1（onefile 解壓 `%TEMP%`、35MB、啟動 2–3 秒），不再以 Python 路線追求瘦身或啟動速度；語意比對（NPU）僅此版可用。
 - 舊 Go 備用版（`go-app/`，127.0.0.1 瀏覽器介面）已退役，違反禁瀏覽器規則。
 
@@ -99,8 +100,8 @@
 
 ## 7. 打包與版號
 
-- 目前版本：**v3.1.4（Wails）— By Jason Wu**。App 名稱統一 **PV Duplicate Cleaner**；視窗標題、側欄、README、exe 檔名、7z 檔名、裡面資料夾名一起改，不只改一個。
-- 打包格式 **7z**（LZMA2 最高壓縮，約 3.6MB，比 zip 小約 22%），現行交付檔 `PV-Duplicate-Cleaner-v3.1.4-plain.7z`，內容：`PV Duplicate Cleaner.exe`、`install-ffmpeg.exe`（手動備援）、`README.md`（使用者使用步驟與情境）、`design.md`（本檔，開發維護準則）。舊版移入 `archive/`，專案根目錄只留現行版。
+- 目前版本：**v3.1.5（Wails）— By Jason Wu**。App 名稱統一 **PV Duplicate Cleaner**；視窗標題、側欄、README、exe 檔名、7z 檔名、裡面資料夾名一起改，不只改一個。
+- 打包格式 **7z**（LZMA2 最高壓縮，約 3.6MB，比 zip 小約 22%），現行交付檔 `PV-Duplicate-Cleaner-v3.1.5-plain.7z`，內容：`PV Duplicate Cleaner.exe`、`install-ffmpeg.exe`（手動備援）、`README.md`（使用者使用步驟與情境）；`design.md`（本檔）只進 GitHub repo，不進發行套件（Jason 2026-12-25 拍板）。舊版移入 `archive/`，專案根目錄只留現行版。
 - 編譯（PowerShell，Windows；需求 Go 1.26+、Wails CLI v2.17.2）：`cd wails-app; wails build -platform windows/amd64 -clean -ldflags "-s -w" -trimpath`，成品 `build/bin/PV Duplicate Cleaner.exe`；arm64 改 `-platform windows/arm64`。安裝器：`go build -trimpath -ldflags "-s -w" -o install-ffmpeg.exe ./cmd/install-ffmpeg/`（Linux 交叉編譯 `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` 亦可）。
 - 建置：**無混淆 plain build**（2026-12-14 定案）：garble 混淆版未簽章 exe 被 Chrome 誤判病毒擋下（zip/7z 皆擋），改 plain 後使用者確認可下載；之後交付預設 plain 7z，不再用 `-obfuscated`/garble。plain exe 11,832,320 bytes（約 11.28 MiB），大於原約 10.6MB 上限，使用者已接受此交付。**不用 UPX、不用 PyInstaller**。Windows exe 只能在 Windows 實測視窗；Linux 只能編譯、驗證 PE 與大小、跑引擎測試。
 

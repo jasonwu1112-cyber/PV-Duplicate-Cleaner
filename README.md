@@ -1,4 +1,4 @@
-# PV Duplicate Cleaner v3.1.4 — By Jason Wu
+# PV Duplicate Cleaner v3.1.5 — By Jason Wu
 
 找出重複的照片與影片，安全地整理。**永遠不直接刪除**——只把你勾選的檔案移動到「待刪除」資料夾，確認沒問題後再由你自己刪。
 
@@ -120,7 +120,7 @@
 
 ---
 
-# PV Duplicate Cleaner v3.1.4 — By Jason Wu (English summary)
+# PV Duplicate Cleaner v3.1.5 — By Jason Wu (English summary)
 
 Finds duplicate photos/videos and moves ticked files to a review folder — **never deletes directly**. Windows 11 x86_64, no install, no admin rights.
 

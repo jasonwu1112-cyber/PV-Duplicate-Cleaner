@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"syscall"
+	"unsafe"
 )
 
 // hideWindow makes a child process run without a CMD window.
@@ -14,23 +15,43 @@ func hideWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }
 
-// openWithDefaultApp opens a file with its registered default app
-// (rundll32 url.dll,FileProtocolHandler). No HideWindow: SW_HIDE would
-// be inherited by the opened app's window (v2.0.7 bug: the review
-// folder opened invisibly and the button looked dead). rundll32 and
-// explorer.exe are GUI processes; neither shows a console window.
-func openWithDefaultApp(path string) error {
-	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", path)
-	return cmd.Start()
+var (
+	shell32       = syscall.NewLazyDLL("shell32.dll")
+	shellExecuteW = shell32.NewProc("ShellExecuteW")
+)
+
+// shellOpen opens path via ShellExecuteW ("open" verb, SW_SHOWNORMAL).
+// v3.1.5 fix: the old rundll32 url.dll,FileProtocolHandler route failed
+// silently for local paths with spaces/Chinese (Start() succeeded,
+// rundll32 then exited without opening anything, so the 開啟 button
+// looked dead for both photos and videos). ShellExecuteW takes the
+// path as a wide string — no quoting/escaping issues — and returns an
+// error code we can surface to the UI instead of swallowing it.
+func shellOpen(path string) error {
+	verb, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	file, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	r, _, _ := shellExecuteW.Call(0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(file)),
+		0, 0, 1 /* SW_SHOWNORMAL */)
+	if r <= 32 {
+		return fmt.Errorf("開啟失敗（ShellExecute 代碼 %d）：%s", r, path)
+	}
+	return nil
 }
 
-// openInExplorer opens a folder in Windows Explorer. Must NOT use
-// HideWindow — Explorer inherits SW_HIDE and opens an invisible
-// window (v2.0.7 "開啟待刪除資料夾沒有反應" bug).
-func openInExplorer(path string) error {
-	cmd := exec.Command("explorer.exe", path)
-	return cmd.Start()
-}
+// openWithDefaultApp opens a file with its registered default app.
+func openWithDefaultApp(path string) error { return shellOpen(path) }
+
+// openInExplorer opens a folder in Windows Explorer (same ShellExecute
+// route; SW_SHOWNORMAL avoids the v2.0.7 invisible-window bug).
+func openInExplorer(path string) error { return shellOpen(path) }
 
 // launchVisiblePowerShell opens a VISIBLE PowerShell window and returns
 // immediately. It goes through `cmd /c start` on purpose: spawning
