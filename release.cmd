@@ -20,8 +20,8 @@ git diff --cached --quiet && echo Nothing to commit, pushing existing commits on
 git push || goto :fail
 git tag %VER% 2>nul && git push origin %VER% || echo Tag %VER% already exists, skipped.
 
-if exist "RELEASE-%VER%.md" (
-  type "RELEASE-%VER%.md" | clip
+if exist "RELEASElogs.md" (
+  type "RELEASElogs.md" | clip
   echo Release notes copied to clipboard.
 )
 start https://github.com/jasonwu1112-cyber/PV-Duplicate-Cleaner/releases/new?tag=%VER%
