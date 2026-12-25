@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"lukechampine.com/blake3"
 )
@@ -20,6 +21,11 @@ import (
 func blake3Hex(data []byte) string {
 	return fmt.Sprintf("%x", blake3.Sum256(data))
 }
+
+var hashBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 1<<20)
+	return &b
+}}
 
 // fileHashes computes MD5 (dual-write compat) and BLAKE3 (exact hash)
 // in one streaming pass.
@@ -31,7 +37,12 @@ func fileHashes(path string) (string, string, error) {
 	defer f.Close()
 	mh := md5.New()
 	bh := blake3.New(32, nil)
-	if _, err := io.Copy(io.MultiWriter(mh, bh), f); err != nil {
+	// 1MiB pooled buffer (v3.2): io.Copy's 32KiB default meant a
+	// syscall + two hash Writes per 32KiB of video; hashes are
+	// identical regardless of chunking.
+	buf := hashBufPool.Get().(*[]byte)
+	defer hashBufPool.Put(buf)
+	if _, err := io.CopyBuffer(io.MultiWriter(mh, bh), f, *buf); err != nil {
 		return "", "", err
 	}
 	return fmt.Sprintf("%x", mh.Sum(nil)), fmt.Sprintf("%x", bh.Sum(nil)), nil
@@ -49,11 +60,15 @@ func exactHashEqual(aB3, bB3, aMD5, bMD5 string) bool {
 // samePlaceMatch implements spec §2.2: capture time within 2s, GPS
 // within 50m, phash distance ≤16. Returns the phash-based similarity.
 func samePlaceMatch(a, b *Photo) (bool, float64) {
+	return samePlaceMatchH(a, b, hashesOf(a), hashesOf(b))
+}
+
+func samePlaceMatchH(a, b *Photo, ha, hb variantHashes) (bool, float64) {
 	if !a.HasGPS || !b.HasGPS {
 		return false, 0
 	}
-	da, okA := parseExifDate(a.Date)
-	db, okB := parseExifDate(b.Date)
+	da, okA := a.parsedDate()
+	db, okB := b.parsedDate()
 	if !okA || !okB {
 		return false, 0
 	}
@@ -63,11 +78,11 @@ func samePlaceMatch(a, b *Photo) (bool, float64) {
 	if haversineM(a.GPSLat, a.GPSLon, b.GPSLat, b.GPSLon) > 50 {
 		return false, 0
 	}
-	p, d, ah := hashDistances(a, b)
+	p, d, ah := hashDistancesH(ha, hb)
 	if p > 16 {
 		return false, 0
 	}
-	_, _, _, color, pix := BestDistances(a, b)
+	color, pix := bestColorPix(a, b)
 	return true, SimilarityPct(p, d, ah, color, pix)
 }
 

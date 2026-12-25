@@ -1,4 +1,4 @@
-// PV Duplicate Cleaner v3.1.6 — Wails backend (Go).
+// PV Duplicate Cleaner v3.2 — Wails backend (Go).
 // Adapter between the frontend (frontend/main.js) and the pure-Go engine
 // (package engine). No temp files are written anywhere: thumbnails are
 // decoded/resized in memory and video frames come from ffmpeg image2pipe
@@ -94,6 +94,12 @@ type App struct {
 	// sleepGen identifies the current sleep countdown; bumping it
 	// cancels any countdown still running.
 	sleepGen int
+	// Thumbnail cache (v3.2): filter/sort re-renders re-request every
+	// thumbnail; without this each one re-decodes the full photo.
+	// Keyed by path+size+mtime so a replaced file misses. Bounded:
+	// cleared wholesale at the cap (simple, no LRU bookkeeping).
+	thumbMu    sync.Mutex
+	thumbCache map[string]string
 }
 
 // NewApp creates a new App application struct.
@@ -682,6 +688,24 @@ func (a *App) runScan(folder string, minSim float64, scanMode string, eco bool, 
 
 	var curBatch, numBatches atomic.Int32
 	numBatches.Store(1)
+	// Progress event throttle (v3.2): the engine ticks per file, and
+	// a cache-hit rescan of thousands of files would otherwise flood
+	// the WebView with thousands of events/DOM updates per second.
+	// Cap at ~20/s; stage changes and the final tick always emit.
+	var progMu sync.Mutex
+	var progLast time.Time
+	var progStage string
+	emitProgress := func(p scanProgress) {
+		progMu.Lock()
+		now := time.Now()
+		if p.Done < p.Total && p.Stage == progStage && now.Sub(progLast) < 50*time.Millisecond {
+			progMu.Unlock()
+			return
+		}
+		progLast, progStage = now, p.Stage
+		progMu.Unlock()
+		runtime.EventsEmit(a.ctx, "scan:progress", p)
+	}
 	opts := engine.ScanOptions{
 		MinSimilarity: minSim,
 		IncludeVideo:  scanMode != "photo",
@@ -705,7 +729,7 @@ func (a *App) runScan(folder string, minSim float64, scanMode string, eco bool, 
 			// Final grouping phase: report its own done/total so the UI
 			// shows "grouping" progress instead of sitting at hashing
 			// 100% looking hung (v2.6).
-			runtime.EventsEmit(a.ctx, "scan:progress", scanProgress{
+			emitProgress(scanProgress{
 				Done: done, Total: total, Name: detail, Stage: phase, Eco: a.ecoCtl.Eco(),
 				Batch: int(curBatch.Load()), Batches: int(numBatches.Load()),
 			})
@@ -715,7 +739,7 @@ func (a *App) runScan(folder string, minSim float64, scanMode string, eco bool, 
 			if isVideoName(name) {
 				stage = "video"
 			}
-			runtime.EventsEmit(a.ctx, "scan:progress", scanProgress{
+			emitProgress(scanProgress{
 				Done: done, Total: total, Name: name, Stage: stage, Eco: a.ecoCtl.Eco(),
 				Batch: int(curBatch.Load()), Batches: int(numBatches.Load()),
 			})
@@ -1316,17 +1340,32 @@ func (a *App) ExportCSV() (string, error) {
 // when no thumbnail can be produced.
 func (a *App) Thumbnail(path string, isVideo bool) string {
 	video := isVideo || isVideoName(path)
-	if video {
-		if uri := videoThumbnail(path); uri != "" {
+	key := ""
+	if fi, err := os.Stat(path); err == nil {
+		key = fmt.Sprintf("%s|%d|%d|%v", path, fi.Size(), fi.ModTime().UnixNano(), video)
+		a.thumbMu.Lock()
+		uri := a.thumbCache[key]
+		a.thumbMu.Unlock()
+		if uri != "" {
 			return uri
 		}
-		return ""
 	}
-	if uri := photoThumbnail(path); uri != "" {
-		return uri
+	uri := ""
+	if video {
+		uri = videoThumbnail(path)
+	} else if uri = photoThumbnail(path); uri == "" {
+		// Photo decode failed (BMP/WebP/HEIC or corrupt): try ffmpeg.
+		uri = videoThumbnail(path)
 	}
-	// Photo decode failed (BMP/WebP/HEIC or corrupt): try ffmpeg.
-	return videoThumbnail(path)
+	if uri != "" && key != "" {
+		a.thumbMu.Lock()
+		if a.thumbCache == nil || len(a.thumbCache) >= 512 {
+			a.thumbCache = map[string]string{}
+		}
+		a.thumbCache[key] = uri
+		a.thumbMu.Unlock()
+	}
+	return uri
 }
 
 func photoThumbnail(path string) string {
@@ -1344,12 +1383,77 @@ func photoThumbnail(path string) string {
 
 // resizeImage downscales to maxW (keeping aspect) with block averaging.
 // Images already smaller than maxW are returned as-is.
+//
+// v3.2: the block loop previously called src.At(x, y).RGBA() for every
+// source pixel — an interface call plus bounds checks on all 12M
+// pixels of a phone photo (~440ms measured). Concrete-type getters
+// read Pix directly and produce the identical 16-bit channel values
+// (same color.*.RGBA() conversions At would have used), so thumbnail
+// bytes are unchanged.
 func resizeImage(src image.Image, maxW int) image.Image {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= maxW {
 		return src
 	}
+	switch im := src.(type) {
+	case *image.YCbCr:
+		return resizeBlocks(w, h, maxW, ycbcrGetter{im})
+	case *image.RGBA:
+		return resizeBlocks(w, h, maxW, rgbaGetter{im})
+	case *image.NRGBA:
+		return resizeBlocks(w, h, maxW, nrgbaGetter{im})
+	case *image.Gray:
+		return resizeBlocks(w, h, maxW, grayGetter{im})
+	default:
+		return resizeBlocks(w, h, maxW, genericGetter{src})
+	}
+}
+
+type pixelGetter interface {
+	rgba(x, y int) (r, g, b, a uint32)
+}
+
+type ycbcrGetter struct{ im *image.YCbCr }
+
+func (g ycbcrGetter) rgba(x, y int) (uint32, uint32, uint32, uint32) {
+	im := g.im
+	yi := im.YOffset(im.Rect.Min.X+x, im.Rect.Min.Y+y)
+	ci := im.COffset(im.Rect.Min.X+x, im.Rect.Min.Y+y)
+	return color.YCbCr{Y: im.Y[yi], Cb: im.Cb[ci], Cr: im.Cr[ci]}.RGBA()
+}
+
+type rgbaGetter struct{ im *image.RGBA }
+
+func (g rgbaGetter) rgba(x, y int) (uint32, uint32, uint32, uint32) {
+	im := g.im
+	i := im.PixOffset(im.Rect.Min.X+x, im.Rect.Min.Y+y)
+	return color.RGBA{im.Pix[i], im.Pix[i+1], im.Pix[i+2], im.Pix[i+3]}.RGBA()
+}
+
+type nrgbaGetter struct{ im *image.NRGBA }
+
+func (g nrgbaGetter) rgba(x, y int) (uint32, uint32, uint32, uint32) {
+	im := g.im
+	i := im.PixOffset(im.Rect.Min.X+x, im.Rect.Min.Y+y)
+	return color.NRGBA{im.Pix[i], im.Pix[i+1], im.Pix[i+2], im.Pix[i+3]}.RGBA()
+}
+
+type grayGetter struct{ im *image.Gray }
+
+func (g grayGetter) rgba(x, y int) (uint32, uint32, uint32, uint32) {
+	im := g.im
+	return color.Gray{im.Pix[im.PixOffset(im.Rect.Min.X+x, im.Rect.Min.Y+y)]}.RGBA()
+}
+
+type genericGetter struct{ im image.Image }
+
+func (g genericGetter) rgba(x, y int) (uint32, uint32, uint32, uint32) {
+	b := g.im.Bounds()
+	return g.im.At(b.Min.X+x, b.Min.Y+y).RGBA()
+}
+
+func resizeBlocks[G pixelGetter](w, h, maxW int, get G) image.Image {
 	dw := maxW
 	dh := h * maxW / w
 	if dh < 1 {
@@ -1372,7 +1476,7 @@ func resizeImage(src image.Image, maxW int) image.Image {
 			var n uint64
 			for sy := y0; sy < y1; sy++ {
 				for sx := x0; sx < x1; sx++ {
-					cr, cg, cb, ca := src.At(b.Min.X+sx, b.Min.Y+sy).RGBA()
+					cr, cg, cb, ca := get.rgba(sx, sy)
 					r += uint64(cr)
 					g += uint64(cg)
 					bl += uint64(cb)
@@ -1418,7 +1522,8 @@ func videoThumbnail(path string) string {
 func ffmpegFrame(ff, input, seek string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	args := []string{"-v", "error", "-ss", seek, "-i", input,
+	args := []string{"-v", "error", "-threads", "1", "-filter_threads", "1",
+		"-ss", seek, "-i", input,
 		"-frames:v", "1", "-vf", "scale=320:-2",
 		"-f", "image2pipe", "-vcodec", "mjpeg", "-"}
 	cmd := exec.CommandContext(ctx, ff, args...)

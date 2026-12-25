@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/bits"
 	"sort"
+	"sync"
 )
 
 // ---------------------------------------------------------------------------
@@ -86,41 +87,69 @@ func lanczos3(x float64) float64 {
 	return math.Sin(px) / px * math.Sin(px/3.0) / (px / 3.0)
 }
 
-type lanczosTap struct {
-	idx int
-	w   float64
+// lanczosAxis holds, for one dimension, the tap window of every output
+// pixel as (start index, weights). Tap indices are contiguous
+// (xmin..xmax clipped to the input), so storing start+weights instead
+// of (idx, weight) pairs makes the inner loop a sequential scan.
+// Axes are cached by (inSize, outSize): a photo scan reuses the same
+// handful of axes (768->64/32/9/8/4/200 and rotations) for every
+// variant of every photo, and recomputing them meant ~100k sin() calls
+// per photo (v3.2). Cached weights are the identical float64 values
+// the uncached computation produced, so results are bit-identical.
+type lanczosAxis struct {
+	starts  []int
+	weights [][]float64
 }
 
-// lanczosTaps precomputes, for one dimension, the (input index, weight)
-// list for every output pixel.
-func lanczosTaps(inSize, outSize int) [][]lanczosTap {
+var (
+	lanczosCacheMu sync.RWMutex
+	lanczosCache   = map[[2]int]*lanczosAxis{}
+)
+
+func lanczosTaps(inSize, outSize int) *lanczosAxis {
+	key := [2]int{inSize, outSize}
+	lanczosCacheMu.RLock()
+	ax := lanczosCache[key]
+	lanczosCacheMu.RUnlock()
+	if ax != nil {
+		return ax
+	}
 	scale := float64(inSize) / float64(outSize)
 	filtScale := scale
 	if filtScale < 1 {
 		filtScale = 1
 	}
 	support := 3.0 * filtScale
-	out := make([][]lanczosTap, outSize)
+	ax = &lanczosAxis{
+		starts:  make([]int, outSize),
+		weights: make([][]float64, outSize),
+	}
 	for xx := 0; xx < outSize; xx++ {
 		center := (float64(xx)+0.5)*scale - 0.5
 		xmin := int(center - support + 0.5)
 		xmax := int(center + support + 0.5)
-		var ws []lanczosTap
+		start := max(xmin, 0)
+		end := min(xmax, inSize-1)
+		ws := make([]float64, 0, end-start+1)
 		var sum float64
-		for x := xmin; x <= xmax; x++ {
-			if x < 0 || x >= inSize {
-				continue // drop out-of-bounds taps (Pillow behaviour)
-			}
+		for x := start; x <= end; x++ {
 			w := lanczos3((float64(x) - center) / filtScale)
-			ws = append(ws, lanczosTap{x, w})
+			ws = append(ws, w)
 			sum += w
 		}
 		for i := range ws {
-			ws[i].w /= sum
+			ws[i] /= sum
 		}
-		out[xx] = ws
+		ax.starts[xx] = start
+		ax.weights[xx] = ws
 	}
-	return out
+	lanczosCacheMu.Lock()
+	if len(lanczosCache) >= 512 {
+		lanczosCache = map[[2]int]*lanczosAxis{} // bound memory on odd sizes
+	}
+	lanczosCache[key] = ax
+	lanczosCacheMu.Unlock()
+	return ax
 }
 
 func clipRound(v float64) uint8 {
@@ -142,44 +171,86 @@ func lanczosResizeGray(src *grayImage, outW, outH int) *grayImage {
 		return out
 	}
 	// Horizontal pass into a uint8 intermediate (Pillow rounds here).
-	xTaps := lanczosTaps(src.w, outW)
+	xAxis := lanczosTaps(src.w, outW)
 	tmp := make([]uint8, src.h*outW)
 	for y := 0; y < src.h; y++ {
 		row := src.px[y*src.w : (y+1)*src.w]
-		for xx, ts := range xTaps {
-			var s float64
-			for _, t := range ts {
-				s += float64(row[t.idx]) * t.w
+		dst := tmp[y*outW : (y+1)*outW]
+		for xx, ws := range xAxis.weights {
+			seg := row[xAxis.starts[xx]:]
+			var sum float64
+			for i, w := range ws {
+				sum += float64(seg[i]) * w
 			}
-			tmp[y*outW+xx] = clipRound(s)
+			dst[xx] = clipRound(sum)
 		}
 	}
-	// Vertical pass.
-	yTaps := lanczosTaps(src.h, outH)
+	// Vertical pass. Accumulating whole rows (tap-major) keeps the
+	// per-output summation order identical to the naive yy/xx/tap loop
+	// (taps ascending) while streaming tmp rows sequentially (v3.2).
+	yAxis := lanczosTaps(src.h, outH)
 	out := make([]uint8, outW*outH)
-	for yy, ts := range yTaps {
-		for xx := 0; xx < outW; xx++ {
-			var s float64
-			for _, t := range ts {
-				s += float64(tmp[t.idx*outW+xx]) * t.w
+	acc := make([]float64, outW)
+	for yy, ws := range yAxis.weights {
+		clear(acc)
+		start := yAxis.starts[yy]
+		for i, w := range ws {
+			row := tmp[(start+i)*outW : (start+i+1)*outW]
+			for xx, v := range row {
+				acc[xx] += float64(v) * w
 			}
-			out[yy*outW+xx] = clipRound(s)
+		}
+		dst := out[yy*outW : (yy+1)*outW]
+		for xx, v := range acc {
+			dst[xx] = clipRound(v)
 		}
 	}
 	return &grayImage{w: outW, h: outH, px: out}
 }
 
-// lanczosResizeRGB resizes an RGB image channel by channel, same as Pillow.
+// lanczosResizeRGB resizes an RGB image channel by channel, same as
+// Pillow. The three channels share one pass (v3.2): per-channel
+// arithmetic and summation order are unchanged, so output bytes are
+// identical to resizing each channel separately, without extracting
+// three channel planes first.
 func lanczosResizeRGB(src *rgbImage, outW, outH int) *rgbImage {
 	out := &rgbImage{w: outW, h: outH, px: make([]uint8, outW*outH*3)}
-	for c := 0; c < 3; c++ {
-		ch := &grayImage{w: src.w, h: src.h, px: make([]uint8, src.w*src.h)}
-		for i := 0; i < src.w*src.h; i++ {
-			ch.px[i] = src.px[i*3+c]
+	if src.w == outW && src.h == outH {
+		copy(out.px, src.px)
+		return out
+	}
+	xAxis := lanczosTaps(src.w, outW)
+	tmp := make([]uint8, src.h*outW*3)
+	for y := 0; y < src.h; y++ {
+		row := src.px[y*src.w*3 : (y+1)*src.w*3]
+		dst := tmp[y*outW*3 : (y+1)*outW*3]
+		for xx, ws := range xAxis.weights {
+			seg := row[xAxis.starts[xx]*3:]
+			var sr, sg, sb float64
+			for i, w := range ws {
+				sr += float64(seg[i*3]) * w
+				sg += float64(seg[i*3+1]) * w
+				sb += float64(seg[i*3+2]) * w
+			}
+			dst[xx*3] = clipRound(sr)
+			dst[xx*3+1] = clipRound(sg)
+			dst[xx*3+2] = clipRound(sb)
 		}
-		rs := lanczosResizeGray(ch, outW, outH)
-		for i := 0; i < outW*outH; i++ {
-			out.px[i*3+c] = rs.px[i]
+	}
+	yAxis := lanczosTaps(src.h, outH)
+	acc := make([]float64, outW*3)
+	for yy, ws := range yAxis.weights {
+		clear(acc)
+		start := yAxis.starts[yy]
+		for i, w := range ws {
+			row := tmp[(start+i)*outW*3 : (start+i+1)*outW*3]
+			for xx, v := range row {
+				acc[xx] += float64(v) * w
+			}
+		}
+		dst := out.px[yy*outW*3 : (yy+1)*outW*3]
+		for xx, v := range acc {
+			dst[xx] = clipRound(v)
 		}
 	}
 	return out
@@ -293,6 +364,7 @@ func applyOrientation(src *rgbImage, orientation int) *rgbImage {
 // M[k][i] = cos((2i+1) * k * pi / 64), row 0 scaled by sqrt(1/32),
 // rows 1.. scaled by sqrt(2/32).
 var dct32 [32][32]float64
+var dct32T [32][32]float64 // transpose, precomputed once (v3.2)
 
 func init() {
 	for k := 0; k < 32; k++ {
@@ -308,6 +380,11 @@ func init() {
 	for k := 1; k < 32; k++ {
 		for i := 0; i < 32; i++ {
 			dct32[k][i] *= s1
+		}
+	}
+	for i := 0; i < 32; i++ {
+		for j := 0; j < 32; j++ {
+			dct32T[i][j] = dct32[j][i]
 		}
 	}
 }
@@ -334,6 +411,12 @@ func matmul32(a, b [32][32]float64) [32][32]float64 {
 // 1..8, skipping DC) -> median threshold -> 64-bit hash, row-major, first
 // value is the most significant bit. The median is NumPy's even-count
 // median: the average of the two middle values.
+//
+// Only rows/cols 1..8 of the DCT are ever read, so only that submatrix
+// is computed (v3.2): Y = dct32[1:9] * X, sub = Y * dct32T[:,1:9].
+// Each element keeps the original k-ascending summation order, so the
+// values (and therefore the hash) are bit-identical to the full
+// 32x32 matmul version at ~1/6 the multiplies.
 func pHash(g *grayImage) uint64 {
 	small := lanczosResizeGray(g, 32, 32)
 	var x [32][32]float64
@@ -342,17 +425,24 @@ func pHash(g *grayImage) uint64 {
 			x[y][xx] = float64(small.px[y*32+xx])
 		}
 	}
-	var mt [32][32]float64 // dct32 transposed
-	for i := 0; i < 32; i++ {
+	var yv [8][32]float64
+	for i := 0; i < 8; i++ {
 		for j := 0; j < 32; j++ {
-			mt[i][j] = dct32[j][i]
+			var sum float64
+			for k := 0; k < 32; k++ {
+				sum += dct32[i+1][k] * x[k][j]
+			}
+			yv[i][j] = sum
 		}
 	}
-	dct := matmul32(matmul32(dct32, x), mt)
 	sub := make([]float64, 0, 64)
-	for y := 1; y < 9; y++ {
-		for xx := 1; xx < 9; xx++ {
-			sub = append(sub, dct[y][xx])
+	for i := 0; i < 8; i++ {
+		for j := 0; j < 8; j++ {
+			var sum float64
+			for k := 0; k < 32; k++ {
+				sum += yv[i][k] * dct32T[k][j+1]
+			}
+			sub = append(sub, sum)
 		}
 	}
 	sorted := append([]float64(nil), sub...)
@@ -426,60 +516,127 @@ func colorSig(rgb *rgbImage) [48]float64 {
 // retained feature memory 8x: 7 variants x 4096 cells is ~28KB per photo
 // instead of ~224KB, which is the difference between ~94MB and ~750MB
 // retained on a 3349-photo library (v2.6 fix for the grouping stall).
-// meanAbsDiffBytes divides by 255, so pix semantics are unchanged.
 func small64(g *grayImage) []byte {
-	small := lanczosResizeGray(g, 64, 64)
-	out := make([]byte, len(small.px))
-	copy(out, small.px)
-	return out
+	// lanczosResizeGray returns a fresh buffer; no extra copy (v3.2).
+	return lanczosResizeGray(g, 64, 64).px
 }
 
 // meanAbsDiffBytes is the mean absolute difference of two byte slices,
 // normalised to 0..1 (divide by 255), matching meanAbsDiff on the
-// 0..1-normalised values exactly.
+// 0..1-normalised values exactly. The sum is integer, so unrolled
+// accumulators cannot change the result (v3.2).
 func meanAbsDiffBytes(a, b []byte) float64 {
 	if len(a) == 0 {
 		return 0
 	}
-	var s int
+	return float64(absDiffSumBytes(a, b)) / (float64(len(a)) * 255.0)
+}
+
+func absDiffSumBytes(a, b []byte) int {
+	var s0, s1, s2, s3 int
+	i := 0
+	for ; i+4 <= len(a); i += 4 {
+		s0 += absInt(int(a[i]) - int(b[i]))
+		s1 += absInt(int(a[i+1]) - int(b[i+1]))
+		s2 += absInt(int(a[i+2]) - int(b[i+2]))
+		s3 += absInt(int(a[i+3]) - int(b[i+3]))
+	}
+	for ; i < len(a); i++ {
+		s0 += absInt(int(a[i]) - int(b[i]))
+	}
+	return s0 + s1 + s2 + s3
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// meanAbsDiffBytesCapped is meanAbsDiffBytes with an exact prune: when
+// the partial sum already exceeds cap, the true mean cannot beat cap,
+// so it returns cap+1 (a value the caller will not select as a new
+// minimum) without scanning the rest. When it completes, the result
+// is the exact mean. BestDistances uses it against the running best
+// pixel difference; the returned minimum is unchanged (v3.2).
+func meanAbsDiffBytesCapped(a, b []byte, cap float64) float64 {
+	if len(a) == 0 {
+		return 0
+	}
+	limit := cap * float64(len(a)) * 255.0
+	sum := 0
+	for i := 0; i < len(a); i += 256 {
+		end := min(i+256, len(a))
+		sum += absDiffSumBytes(a[i:end], b[i:end])
+		if float64(sum) > limit {
+			return cap + 1
+		}
+	}
+	return float64(sum) / (float64(len(a)) * 255.0)
+}
+
+// meanAbsDiffCapped is the float64 analogue for colour signatures:
+// partial sums are monotone (terms >= 0) and keep the original
+// summation order, so exceeding cap*len proves the mean cannot beat
+// cap (v3.2).
+func meanAbsDiffCapped(a, b []float64, cap float64) float64 {
+	if len(a) == 0 {
+		return 0
+	}
+	limit := cap * float64(len(a))
+	var sum float64
 	for i := range a {
-		d := int(a[i]) - int(b[i])
+		d := a[i] - b[i]
 		if d < 0 {
 			d = -d
 		}
-		s += d
+		sum += d
+		if sum > limit {
+			return cap + 1
+		}
 	}
-	return float64(s) / (float64(len(a)) * 255.0)
+	return sum / float64(len(a))
 }
 
 // sharpness is the variance of adjacent-pixel differences on a 200x200
 // grayscale resize (Python's _sharpness: population variance of the
-// horizontal + vertical first differences).
+// horizontal + vertical first differences). Two passes over the pixels
+// in the original diff order (horizontal row-major, then vertical)
+// give the identical float64 result without materialising the diff
+// slice (v3.2).
 func sharpness(g *grayImage) float64 {
 	small := lanczosResizeGray(g, 200, 200)
 	n := 200
-	diffs := make([]float64, 0, 2*n*(n-1))
+	count := float64(2 * n * (n - 1))
+	var sum float64
 	for y := 0; y < n; y++ {
 		row := small.px[y*n : (y+1)*n]
 		for x := 0; x < n-1; x++ {
-			diffs = append(diffs, float64(int(row[x+1])-int(row[x])))
+			sum += float64(int(row[x+1]) - int(row[x]))
 		}
 	}
 	for y := 0; y < n-1; y++ {
 		for x := 0; x < n; x++ {
-			diffs = append(diffs, float64(int(small.px[(y+1)*n+x])-int(small.px[y*n+x])))
+			sum += float64(int(small.px[(y+1)*n+x]) - int(small.px[y*n+x]))
 		}
 	}
-	var mean float64
-	for _, d := range diffs {
-		mean += d
-	}
-	mean /= float64(len(diffs))
+	mean := sum / count
 	var vari float64
-	for _, d := range diffs {
-		vari += (d - mean) * (d - mean)
+	for y := 0; y < n; y++ {
+		row := small.px[y*n : (y+1)*n]
+		for x := 0; x < n-1; x++ {
+			d := float64(int(row[x+1])-int(row[x])) - mean
+			vari += d * d
+		}
 	}
-	return vari / float64(len(diffs))
+	for y := 0; y < n-1; y++ {
+		for x := 0; x < n; x++ {
+			d := float64(int(small.px[(y+1)*n+x])-int(small.px[y*n+x])) - mean
+			vari += d * d
+		}
+	}
+	return vari / count
 }
 
 // meanAbsDiff is the mean absolute difference of two float slices
@@ -530,34 +687,56 @@ func downscaleToFit(rgb *rgbImage, maxDim int) *rgbImage {
 	return areaResizeRGB(rgb, outW, outH)
 }
 
+// areaAxis precomputes, for one dimension of an area-average resize,
+// each output pixel's source start index and fractional edge weights.
+// The weight values are computed with the identical float64 formula
+// the per-pixel loop used, and accumulation order is unchanged, so
+// output bytes are bit-identical (v3.2) without per-source-pixel
+// Min/Max recomputation.
+type areaAxis struct {
+	starts  []int
+	weights [][]float64
+}
+
+func makeAreaAxis(inSize, outSize int) areaAxis {
+	scale := float64(inSize) / float64(outSize)
+	ax := areaAxis{starts: make([]int, outSize), weights: make([][]float64, outSize)}
+	for o := 0; o < outSize; o++ {
+		o0 := float64(o) * scale
+		o1 := o0 + scale
+		s0 := int(o0)
+		s1 := min(inSize, int(math.Ceil(o1)))
+		ws := make([]float64, 0, s1-s0)
+		for si := s0; si < s1; si++ {
+			ws = append(ws, math.Min(o1, float64(si+1))-math.Max(o0, float64(si)))
+		}
+		ax.starts[o] = s0
+		ax.weights[o] = ws
+	}
+	return ax
+}
+
 // areaResizeRGB resizes by weighted area averaging: each output pixel
 // is the average of the source rectangle it covers, with fractional
 // edge weights. Fast single pass, good quality for large ratios.
 func areaResizeRGB(src *rgbImage, outW, outH int) *rgbImage {
 	out := &rgbImage{w: outW, h: outH, px: make([]uint8, outW*outH*3)}
-	xScale := float64(src.w) / float64(outW)
-	yScale := float64(src.h) / float64(outH)
+	xAxis := makeAreaAxis(src.w, outW)
+	yAxis := makeAreaAxis(src.h, outH)
 	for oy := 0; oy < outH; oy++ {
-		y0 := float64(oy) * yScale
-		y1 := y0 + yScale
-		sy0 := int(y0)
-		sy1 := min(src.h, int(math.Ceil(y1)))
+		yStart := yAxis.starts[oy]
 		for ox := 0; ox < outW; ox++ {
-			x0 := float64(ox) * xScale
-			x1 := x0 + xScale
-			sx0 := int(x0)
-			sx1 := min(src.w, int(math.Ceil(x1)))
+			xStart := xAxis.starts[ox]
 			var rSum, gSum, bSum, wSum float64
-			for sy := sy0; sy < sy1; sy++ {
-				wy := math.Min(y1, float64(sy+1)) - math.Max(y0, float64(sy))
-				row := sy * src.w * 3
-				for sx := sx0; sx < sx1; sx++ {
-					wx := math.Min(x1, float64(sx+1)) - math.Max(x0, float64(sx))
+			for yi, wy := range yAxis.weights[oy] {
+				row := (yStart + yi) * src.w * 3
+				seg := src.px[row+xStart*3:]
+				for xi, wx := range xAxis.weights[ox] {
 					w := wx * wy
-					i := row + sx*3
-					rSum += float64(src.px[i]) * w
-					gSum += float64(src.px[i+1]) * w
-					bSum += float64(src.px[i+2]) * w
+					i := xi * 3
+					rSum += float64(seg[i]) * w
+					gSum += float64(seg[i+1]) * w
+					bSum += float64(seg[i+2]) * w
 					wSum += w
 				}
 			}

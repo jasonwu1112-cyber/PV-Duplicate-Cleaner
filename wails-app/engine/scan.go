@@ -453,25 +453,77 @@ func ScanFolder(folder string, opts ScanOptions) (result *ScanResult, err error)
 					tick(filepath.Base(p))
 				}
 			} else {
-				for _, p := range batchVideoFiles {
-					if stopped() {
-						break
-					}
-					if cache != nil {
-						if fi, err := os.Stat(p); err == nil {
-							if v, ok := cache.lookupVideo(p, fi.Size(), fi.ModTime().UnixNano()); ok {
-								batchVideos = append(batchVideos, v)
-								tick(filepath.Base(p))
-								continue
+				// Load (hash + ffprobe) in parallel (v3.2): this loop
+				// was serial, so 554 videos paid MD5+BLAKE3 over every
+				// byte plus one ffprobe spawn each on a single core
+				// while photo hashing and frame extraction were
+				// parallel. Hashing is CPU work like photo hashing, so
+				// it uses the photo pool size/gate (eco still limits
+				// to 2); frame extraction keeps its own cap below.
+				// Results land in index slots so batchVideos order —
+				// and therefore grouping representative order — is
+				// identical to the serial version.
+				loaded := make([]*Video, len(batchVideoFiles))
+				{
+					jobs := make(chan int)
+					var wg sync.WaitGroup
+					for i := 0; i < photoWorkers; i++ {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							for idx := range jobs {
+								if stopped() {
+									continue
+								}
+								p := batchVideoFiles[idx]
+								if cache != nil {
+									if fi, err := os.Stat(p); err == nil {
+										if v, ok := cache.lookupVideo(p, fi.Size(), fi.ModTime().UnixNano()); ok {
+											loaded[idx] = v
+											tick(filepath.Base(p))
+											continue
+										}
+									}
+								}
+								if !photoGate.acquire(opts.Stop) {
+									continue
+								}
+								v, err := func() (v *Video, err error) {
+									defer func() {
+										if r := recover(); r != nil {
+											v, err = nil, fmt.Errorf("load video panic: %v", r)
+										}
+									}()
+									return LoadVideo(p)
+								}()
+								photoGate.release()
+								if err != nil {
+									tick(filepath.Base(p))
+									continue
+								}
+								loaded[idx] = v
 							}
+						}()
+					}
+				sendLoad:
+					for idx := range batchVideoFiles {
+						if opts.Stop != nil {
+							select {
+							case <-opts.Stop:
+								break sendLoad
+							case jobs <- idx:
+							}
+						} else {
+							jobs <- idx
 						}
 					}
-					v, err := LoadVideo(p)
-					if err != nil {
-						tick(filepath.Base(p))
-						continue
+					close(jobs)
+					wg.Wait()
+				}
+				for _, v := range loaded {
+					if v != nil {
+						batchVideos = append(batchVideos, v)
 					}
-					batchVideos = append(batchVideos, v)
 				}
 				// MD5-identical videos (in any earlier batch too) skip
 				// frame extraction and tick now.
@@ -683,6 +735,7 @@ func groupPhotos(photos []*Photo, minSim float64, stop <-chan struct{}, progress
 	}
 	var seen []struct {
 		rep     *Photo
+		hashes  variantHashes // compact rep hashes, reused per comparison (v3.2)
 		members []photoMember
 	}
 groupLoop:
@@ -699,9 +752,10 @@ groupLoop:
 				}
 			}
 		}
+		phHashes := hashesOf(ph)
 		placed := false
 		for i := range seen {
-			tier, reason, sim := ClassifyPhoto(seen[i].rep, ph)
+			tier, reason, sim := classifyPhotoH(seen[i].rep, ph, seen[i].hashes, phHashes)
 			if (tier == TierExact || tier == TierDuplicate) && (sim >= minSim || isSamePlaceReason(reason)) {
 				seen[i].members = append(seen[i].members, photoMember{ph, tier, reason, sim})
 				placed = true
@@ -711,8 +765,9 @@ groupLoop:
 		if !placed {
 			seen = append(seen, struct {
 				rep     *Photo
+				hashes  variantHashes
 				members []photoMember
-			}{ph, []photoMember{{ph, "keep", "", 100.0}}})
+			}{ph, phHashes, []photoMember{{ph, "keep", "", 100.0}}})
 		}
 	}
 	if progress != nil {
@@ -722,10 +777,24 @@ groupLoop:
 		if len(g.members) <= 1 {
 			continue
 		}
-		members := append([]photoMember(nil), g.members...)
-		sort.Slice(members, func(i, j int) bool {
-			return members[i].ph.KeepScore().Compare(members[j].ph.KeepScore()) > 0
+		// KeepScore precomputed once per member (v3.2): the comparator
+		// previously recomputed it O(m log m) times, date parse and
+		// copy-name check included. Same scores, same ordering.
+		type scoredMember struct {
+			m     photoMember
+			score KeepScore
+		}
+		scored := make([]scoredMember, len(g.members))
+		for i, m := range g.members {
+			scored[i] = scoredMember{m, m.ph.KeepScore()}
+		}
+		sort.Slice(scored, func(i, j int) bool {
+			return scored[i].score.Compare(scored[j].score) > 0
 		})
+		members := make([]photoMember, len(scored))
+		for i := range scored {
+			members[i] = scored[i].m
+		}
 		// Reference members are always keepers (v2.8): the best-scored
 		// reference file is the Keep, other reference files are
 		// ExtraKeeps, and only non-reference files can be candidates.
@@ -849,10 +918,21 @@ groupLoop:
 		if len(g.members) <= 1 {
 			continue
 		}
-		members := append([]videoMember(nil), g.members...)
-		sort.Slice(members, func(i, j int) bool {
-			return members[i].v.KeepScore().Compare(members[j].v.KeepScore()) > 0
+		type scoredMember struct {
+			m     videoMember
+			score VideoKeepScore
+		}
+		scored := make([]scoredMember, len(g.members))
+		for i, m := range g.members {
+			scored[i] = scoredMember{m, m.v.KeepScore()}
+		}
+		sort.Slice(scored, func(i, j int) bool {
+			return scored[i].score.Compare(scored[j].score) > 0
 		})
+		members := make([]videoMember, len(scored))
+		for i := range scored {
+			members[i] = scored[i].m
+		}
 		anyReference := false
 		for _, m := range members {
 			if isReferencePath(m.v.Path, normRefs) {

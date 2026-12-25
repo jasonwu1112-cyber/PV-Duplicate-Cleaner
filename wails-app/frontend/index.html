@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>PV Duplicate Cleaner v3.1.6</title>
+<title>PV Duplicate Cleaner v3.2</title>
 <link rel="stylesheet" href="./style.css"/>
 </head>
 <body>
@@ -11,8 +11,7 @@
   <aside class="sidebar">
     <div class="logo">PV Duplicate <span>Cleaner</span></div>
     <nav class="nav">
-      <button data-view="dashboard" class="active"><span class="ico">▦</span><span data-i18n="nav_dashboard">總覽</span></button>
-      <button data-view="scan"><span class="ico">▶</span><span data-i18n="nav_scan">開始掃描</span></button>
+      <button data-view="scan" class="active"><span class="ico">▶</span><span data-i18n="nav_scan">開始掃描</span></button>
       <button data-view="photos"><span class="ico">🖼</span><span data-i18n="nav_photos">照片</span></button>
       <button data-view="videos"><span class="ico">🎬</span><span data-i18n="nav_videos">影片</span></button>
     </nav>
@@ -30,7 +29,12 @@
       <div><span class="k" data-i18n="setting_ffmpeg">ffmpeg</span><span id="ssFfmpeg">—</span></div>
       <div><span class="k" data-i18n="setting_lang">語言</span><span id="ssLang">中文</span></div>
     </div>
-    <div class="ver">v3.1.6<br/>By Jason Wu</div>
+    <details class="about">
+      <summary data-i18n="about_title">關於</summary>
+      <p data-i18n="about_body">找出重複的照片與影片，感知雜湊比對重新壓縮、縮放、旋轉的副本。永不直接刪除——只把勾選的檔案移動到待刪除資料夾，確認後由你自行清空。v3.2 · MIT 授權</p>
+      <button class="about-link" id="repoLink">GitHub</button>
+    </details>
+    <div class="ver">v3.2<br/>By Jason Wu</div>
   </aside>
 
   <main class="main">

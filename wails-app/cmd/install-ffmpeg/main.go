@@ -31,6 +31,14 @@ var downloadURLs = []string{
 }
 
 func main() {
+	// --license prints the embedded MIT license and exits.
+	for _, arg := range os.Args[1:] {
+		if arg == "--license" {
+			fmt.Print(licenseText)
+			return
+		}
+	}
+
 	fmt.Println("PV Duplicate Cleaner — ffmpeg 安裝器（備援）")
 	fmt.Println("正常情況 App 內會自動安裝；此工具供自動安裝失敗時手動使用。")
 	fmt.Println()

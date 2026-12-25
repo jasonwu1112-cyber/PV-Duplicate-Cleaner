@@ -105,23 +105,30 @@ func audioFingerprint(v *Video, stop <-chan struct{}) (fp []uint32, failed bool)
 }
 
 // matchFingerprint slides short over long and returns the best
-// alignment (index into long) and mean bit similarity 0..1.
+// alignment (index into long) and mean bit similarity 0..1. Ties keep
+// the first offset (strict >), as before. (A branch-and-bound prune
+// was measured slower in v3.2 — the best alignment is usually found
+// late, so the bound rarely bites and the per-item branch costs more
+// than the popcounts it saves; the exhaustive slide stays.)
 func matchFingerprint(long, short []uint32) (int, float64) {
 	if len(short) == 0 || len(long) < len(short) {
 		return -1, 0
 	}
-	bestOff, bestSim := -1, 0.0
+	bestOff, bestSame := -1, 0
 	for off := 0; off+len(short) <= len(long); off++ {
 		same := 0
-		for i, s := range short {
-			same += 32 - bits.OnesCount32(long[off+i]^s)
+		win := long[off : off+len(short)]
+		for i, sv := range short {
+			same += 32 - bits.OnesCount32(win[i]^sv)
 		}
-		sim := float64(same) / float64(len(short)*32)
-		if sim > bestSim {
-			bestOff, bestSim = off, sim
+		if same > bestSame {
+			bestOff, bestSame = off, same
 		}
 	}
-	return bestOff, bestSim
+	if bestOff < 0 {
+		return -1, 0
+	}
+	return bestOff, float64(bestSame) / float64(len(short)*32)
 }
 
 // fingerprintCandidate is the cheap pair prune (v3.1.3): slide in steps
@@ -130,35 +137,37 @@ func matchFingerprint(long, short []uint32) (int, float64) {
 // similarity; unrelated audio sits near 0.50. Only candidates pay for
 // the exact slide + visual confirmation. Without this, 554 videos meant
 // ~150k exact slides and Part 3 looked hung at clip 1.
+//
+// v3.2: sample indices live in a stack array (the old code allocated
+// an index slice for every one of the ~150k pairs) and the 0.75/0.80
+// thresholds collapse to one exact integer comparison (sim >= 0.75
+// iff same >= 24*n; the old 0.80 early-exit was only a shortcut to
+// the same boolean). Result identical, ~5% faster measured.
 func fingerprintCandidate(long, short []uint32) bool {
 	if len(short) == 0 || len(long) < len(short) {
 		return false
 	}
 	const samples = 24
-	idx := make([]int, 0, samples)
-	if len(short) <= samples {
-		for i := range short {
-			idx = append(idx, i)
-		}
-	} else {
-		for i := 0; i < samples; i++ {
-			idx = append(idx, i*(len(short)-1)/(samples-1))
+	n := min(len(short), samples)
+	var idx [samples]int
+	for k := 0; k < n; k++ {
+		idx[k] = k
+		if len(short) > samples {
+			idx[k] = k * (len(short) - 1) / (samples - 1)
 		}
 	}
-	best := 0.0
+	need := 24 * n // same >= need  <=>  sim >= 0.75
 	for off := 0; off+len(short) <= len(long); off += 2 {
 		same := 0
-		for _, i := range idx {
+		for k := 0; k < n; k++ {
+			i := idx[k]
 			same += 32 - bits.OnesCount32(long[off+i]^short[i])
 		}
-		if sim := float64(same) / float64(len(idx)*32); sim > best {
-			best = sim
-			if best >= 0.80 {
-				return true
-			}
+		if same >= need {
+			return true
 		}
 	}
-	return best >= 0.75
+	return false
 }
 
 // frameHashAt extracts one frame hash at time t (seconds).
@@ -168,7 +177,8 @@ func frameHashAt(path string, t float64, stop <-chan struct{}) ([3]uint64, bool)
 		return [3]uint64{}, false
 	}
 	out, _, err := runCaptureStop([]string{
-		ff, "-y", "-v", "error", "-ss", strconv.FormatFloat(t, 'f', 3, 64),
+		ff, "-y", "-v", "error", "-threads", "1", "-filter_threads", "1",
+		"-ss", strconv.FormatFloat(t, 'f', 3, 64),
 		"-i", path, "-vf", "scale=320:-2", "-vframes", "1",
 		"-f", "image2pipe", "-vcodec", "mjpeg", "-",
 	}, nil, clipFrameTimeout, stop)
@@ -528,6 +538,19 @@ func detectPartialClips(videos []*Video, existing []Group, opts ScanOptions, nor
 	}
 	best := map[*Video]hit{}
 	var bestMu sync.Mutex
+	// Longest-first candidate order (v3.2): a clip joins its LONGEST
+	// matching source, ties broken by original list order (the old
+	// loop replaced clipBest only on a strictly longer hit). Scanning
+	// sources in stable duration-descending order therefore makes
+	// the FIRST confirmed hit the final keeper — every later source
+	// is no longer and could never replace it — so Phase B stops
+	// there instead of fingerprint-sliding and visually confirming
+	// (ffmpeg frames) against every remaining source. Keeper choice,
+	// offset and similarity are identical.
+	sortedLongs := append([]*Video(nil), videos...)
+	sort.SliceStable(sortedLongs, func(i, j int) bool {
+		return sortedLongs[i].Duration > sortedLongs[j].Duration
+	})
 	{
 		jobs := make(chan *Video)
 		var wg sync.WaitGroup
@@ -546,15 +569,28 @@ func detectPartialClips(videos []*Video, existing []Group, opts ScanOptions, nor
 					}
 					hb.setCurrent(clip.Path)
 					var clipBest *hit
-					for _, long := range videos {
+					// Skip sources too long for the ratio window
+					// (ratio < 0.10) by binary search; the bound is a
+					// superset and the exact ratio check below still
+					// runs, so eligibility is unchanged.
+					start := sort.Search(len(sortedLongs), func(i int) bool {
+						return sortedLongs[i].Duration <= clip.Duration*10*(1+1e-9)
+					})
+					for _, long := range sortedLongs[start:] {
 						if stopped() {
 							break
 						}
-						if long == clip || long.Duration <= clip.Duration+1 {
+						if long.Duration <= clip.Duration+1 {
+							break // descending: nothing later qualifies
+						}
+						if long == clip {
 							continue
 						}
 						ratio := clip.Duration / long.Duration
-						if ratio < 0.10 || ratio > 0.95 {
+						if ratio > 0.95 {
+							break // descending: ratio only grows
+						}
+						if ratio < 0.10 {
 							continue
 						}
 						if grouped[[2]string{clip.Path, long.Path}] {
@@ -599,10 +635,9 @@ func detectPartialClips(videos []*Video, existing []Group, opts ScanOptions, nor
 						if !ok {
 							continue
 						}
-						if clipBest == nil || long.Duration > clipBest.long.Duration {
-							h := hit{long, offset, sim}
-							clipBest = &h
-						}
+						h := hit{long, offset, sim}
+						clipBest = &h
+						break // first hit in longest-first order is final
 					}
 					gate.release()
 					if clipBest != nil {

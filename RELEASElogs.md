@@ -1,19 +1,17 @@
-# PV Duplicate Cleaner v3.1.6
+# PV Duplicate Cleaner v3.2
 
 ## Changes
-- v3.1.6: fix 選擇資料夾 (Select Folder) failing when the previous folder was moved/deleted — Wails errored with "default directory ... does not exist" and never showed the picker. Now falls back to the nearest existing parent folder (or home), picker always opens. Applies to scan and protected-folder selection.
-- v3.1.5: fix 開啟 (Open) button silently failing for photos and videos — replaced rundll32 FileProtocolHandler with ShellExecuteW (handles spaces/Chinese paths, errors now shown in UI instead of swallowed). Open-folder uses the same route.
-- v3.1.4: Part 3 clip-detection performance (cores-2 workers, 600s fingerprint cap, MD5-shared extraction, clip features cached immediately, memoised visual confirm, ETA), app icon + exe VersionInfo (Jason Wu).
-- v3.1.3: Part 3 hang fix (pair pruning, per-file timeout), responsive Stop.
-- v3.1.2: copy-name (1) deleted first, slim scan cache, filter counts.
-- v3.1.1: dynamic eco mode, Part 1/2/3 stage display.
-- v3.1: BLAKE3, EXIF GPS grouping, screenshot filter, broken-file report, partial-clip detection.
+- 文件合併定版：規格併入 `design.md`、Takeout SOP 併入 `README.md`（繁中／English 雙語對等），新增 MIT `LICENSE`；文件只留現行版說明。
+- 效能改善：照片載入約 -23%、分組約 -69%（3349 張合成）、縮圖約 -38%、快取寫入約 -78%、影片載入平行化、Part 3 首命中即停；判定語意凍結不變（永不直接刪除、保留排序、相似度分級、預設勾選），加速前後結果以對照測試證明一致。
+- `release.cmd` 自動讀取本檔標題版號作為預設版本。
+- 側欄「總覽」與「開始掃描」合併為「開始掃描」一項（上方掃描設定、下方總覽統計，篩選雙向連動不變）；側欄底部新增可收合「關於」簡介（功能、安全保證、版號、MIT 授權、GitHub 連結）。
 
 ## Asset
-`PV-Duplicate-Cleaner-v3.1.6-plain.7z`
-SHA-256 `21f19f554aee6b58085a3e38d606602f654afcc368724e126ebfd9a4238e1789`
+`PV-Duplicate-Cleaner-v3.2-plain.7z`
+SHA-256 `4ecb438ba6d5286337a0086d5389a274569d29f5cdbdd30ab991bc6a77fd2bbc`
 
 Package contents: `PV Duplicate Cleaner.exe`, `install-ffmpeg.exe`, `README.md`
-(design docs live in this repo only, not in the release package).
+(MIT LICENSE text is embedded in both exes — run with `--license` to view;
+design docs and `LICENSE` live in this repo only, not in the release package).
 Requires Windows 11 x86_64 + WebView2 runtime. ffmpeg auto-installs in-app
 (`install-ffmpeg.exe` is a standalone fallback).

@@ -12,7 +12,7 @@ package engine
 // is discarded and rebuilt; cache write failures never block a scan.
 //
 // The on-disk payload reuses the checkpoint binary codec
-// (checkpointBatch) behind a magic header, gzip BestCompression.
+// (checkpointBatch) behind a magic header, gzip compressed.
 // Codec v5 stores Small as 32x32 4-bit (512B/variant) and Color as
 // raw bytes, so a 3349-photo cache is single-digit MB (v3.1.2;
 // v3.1.1 wrote 75MB with full 64x64 signatures at BestSpeed).
@@ -78,22 +78,28 @@ func openScanCache(path string) *scanCache {
 }
 
 // lookupPhoto returns the cached photo when path+size+mtime all match.
+// The feature copy (toPhoto, ~28KB of Small signatures) happens
+// outside the mutex (v3.2): parallel photo workers previously
+// serialised on it. Stored entries are never mutated in place
+// (store replaces the whole entry), so the grabbed value stays valid.
 func (c *scanCache) lookupPhoto(path string, size, modTime int64) (*Photo, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.total++
 	cp, ok := c.photos[path]
 	if !ok || cp.Size != size || cp.ModTime != modTime {
+		c.mu.Unlock()
 		return nil, false
 	}
 	c.hits++
+	c.mu.Unlock()
 	return cp.toPhoto(), true
 }
 
 func (c *scanCache) storePhoto(p *Photo) {
+	cp := p.toCheckpoint() // copy outside the mutex (v3.2)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.photos[p.Path] = p.toCheckpoint()
+	c.photos[p.Path] = cp
 	c.dirty = true
 }
 
@@ -101,13 +107,14 @@ func (c *scanCache) storePhoto(p *Photo) {
 // path+size+mtime all match.
 func (c *scanCache) lookupVideo(path string, size, modTime int64) (*Video, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.total++
 	cv, ok := c.videos[path]
 	if !ok || cv.Size != size || cv.ModTime != modTime {
+		c.mu.Unlock()
 		return nil, false
 	}
 	c.hits++
+	c.mu.Unlock()
 	v := cv.toVideo()
 	v.fromCache = true
 	return v, true
@@ -121,10 +128,51 @@ func (c *scanCache) storeVideo(v *Video) {
 	if len(v.FrameHashes) == 0 && v.FrameError == "" && !v.AudioChecked && !v.ClipChecked {
 		return
 	}
+	cv := v.toCheckpoint() // copy outside the mutex (v3.2)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.videos[v.Path] = v.toCheckpoint()
+	// Part 3 stores every checked video twice (Phase A persist +
+	// scan-end persist); an unchanged entry must not re-dirty the
+	// cache and force a second full rewrite (v3.2).
+	if old, ok := c.videos[v.Path]; ok && equalCheckpointVideo(old, cv) {
+		return
+	}
+	c.videos[v.Path] = cv
 	c.dirty = true
+}
+
+// equalCheckpointVideo reports whether two cached video entries are
+// field-identical (slices element-wise).
+func equalCheckpointVideo(a, b checkpointVideo) bool {
+	if a.Path != b.Path || a.MD5 != b.MD5 || a.Blake3 != b.Blake3 ||
+		a.AudioChecked != b.AudioChecked || a.ClipChecked != b.ClipChecked ||
+		a.Size != b.Size || a.Ext != b.Ext || a.Duration != b.Duration ||
+		a.Width != b.Width || a.Height != b.Height || a.Codec != b.Codec ||
+		a.Creation != b.Creation || a.Date != b.Date ||
+		a.DateSource != b.DateSource || a.FrameError != b.FrameError ||
+		a.ModTime != b.ModTime {
+		return false
+	}
+	if len(a.AudioFP) != len(b.AudioFP) || len(a.ClipSamples) != len(b.ClipSamples) ||
+		len(a.FrameHashes) != len(b.FrameHashes) {
+		return false
+	}
+	for i := range a.AudioFP {
+		if a.AudioFP[i] != b.AudioFP[i] {
+			return false
+		}
+	}
+	for i := range a.ClipSamples {
+		if a.ClipSamples[i] != b.ClipSamples[i] {
+			return false
+		}
+	}
+	for i := range a.FrameHashes {
+		if a.FrameHashes[i] != b.FrameHashes[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *scanCache) stats() (hits, total int) {
@@ -162,8 +210,19 @@ func (c *scanCache) save() error {
 		os.Remove(tmp)
 		return err
 	}
-	gz, _ := gzip.NewWriterLevel(bw, gzip.BestCompression)
-	encErr := encodeCheckpointBatch(gz, batch)
+	// DefaultCompression, not BestCompression (v3.2): measured on
+	// 3349 smooth signatures, BestCompression encode took 4.03s vs
+	// 0.87s at Default for +0.36% file size — and the cache is saved
+	// mid-scan (Part 3 Phase A persist) as well as at scan end.
+	gz, _ := gzip.NewWriterLevel(bw, gzip.DefaultCompression)
+	// Buffer between the codec and gzip (v3.2): the codec writes
+	// thousands of tiny uvarints, and feeding them straight into the
+	// compressor was the dominant cost of saving a large cache.
+	enc := bufio.NewWriter(gz)
+	encErr := encodeCheckpointBatch(enc, batch)
+	if encErr == nil {
+		encErr = enc.Flush()
+	}
 	gzErr := gz.Close()
 	flushErr := bw.Flush()
 	closeErr := f.Close()
@@ -171,7 +230,11 @@ func (c *scanCache) save() error {
 		os.Remove(tmp)
 		return encErr
 	}
-	return os.Rename(tmp, c.path)
+	if err := os.Rename(tmp, c.path); err != nil {
+		return err
+	}
+	c.dirty = false // a second save with no changes is a no-op (v3.2)
+	return nil
 }
 
 // ClearCacheFile removes the cache file (missing file is not an error).

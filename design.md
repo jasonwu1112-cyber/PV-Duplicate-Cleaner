@@ -1,12 +1,12 @@
 # Design.md — PV Duplicate Cleaner 維護準則
 
-> 唯一準則語言：繁體中文。本檔只收程式維護規則；使用者操作 SOP 在 README.md / SOP.md。
-> 原則：規則與教訓只寫一次，過時敘述直接刪，不留矛盾版本。
+> 唯一準則語言：繁體中文。本檔只收程式維護規則（含 §11 v3.1 功能規格，已實作）；使用者操作說明與 Google Takeout SOP 在 README.md。
+> 原則：規則與教訓只寫一次，過時敘述直接刪，不留矛盾版本。本檔僅在 GitHub repo，不含發行套件。
 
 ## 1. 實作現況
 
-- 主力：**Go + Wails v2**（v2.0 起，v3.0 2026-12-14 全面稽核定版，現行 **v3.1.6**，2026-12-25），原生視窗，exe 約 11.9MB（Wails GUI 上限 13MB）、冷啟動 <1 秒、零 `%TEMP%` 寫入、不開瀏覽器。v3.0 核心行為凍結（相似度分級、時間戳記優先、永不直接刪除、Reference/Ignore/再驗證/manifest、快取、WebView2 LocalAppData 共用不改語意），僅做稽核缺口修復：panic 防護（engine worker/ScanFolder/app goroutine 三層 recover，單檔損壞不拖垮整批）、manifest 寫入失敗可見、掃描 ETA（真實速率推估）、鍵盤 focus-visible、ffmpeg 檢查中標籤 i18n 化。
-- v3.1（2026-12-25，Jason 核准 P1+P2，規格 `spec-v3.1.md`，目標安全＞簡潔＞快速、錯誤影響封頂只列組／只報告／預設不勾）：BLAKE3＋MD5 雙寫 exact hash、EXIF 時間＋GPS 同組（≤2s＋≤50m＋phash）、截圖分類篩選、損壞/空檔/錯誤副檔名報告（只報告不移動）、影片片段偵測（chromaprint 音訊指紋＋視覺確認 ≥85%、Clip Offset、預設不勾＋全選不勾；無 chromaprint 自動視覺備援）。AI 語意比對不做（同類工具對照 Czkawka/dupeGuru/VDF 後裁決）。
+- 主力：**Go + Wails v2**（v2.0 起，v3.0 2026-12-14 全面稽核定版，現行 **v3.2**，2026-12-25 文件合併定版＋效能改善，核心行為凍結不變；前版 v3.1.6），原生視窗，exe 約 11.9MB（Wails GUI 上限 13MB）、冷啟動 <1 秒、零 `%TEMP%` 寫入、不開瀏覽器。v3.0 核心行為凍結（相似度分級、時間戳記優先、永不直接刪除、Reference/Ignore/再驗證/manifest、快取、WebView2 LocalAppData 共用不改語意），僅做稽核缺口修復：panic 防護（engine worker/ScanFolder/app goroutine 三層 recover，單檔損壞不拖垮整批）、manifest 寫入失敗可見、掃描 ETA（真實速率推估）、鍵盤 focus-visible、ffmpeg 檢查中標籤 i18n 化。
+- v3.1（2026-12-25，Jason 核准 P1+P2，規格見 §11，目標安全＞簡潔＞快速、錯誤影響封頂只列組／只報告／預設不勾）：BLAKE3＋MD5 雙寫 exact hash、EXIF 時間＋GPS 同組（≤2s＋≤50m＋phash）、截圖分類篩選、損壞/空檔/錯誤副檔名報告（只報告不移動）、影片片段偵測（chromaprint 音訊指紋＋視覺確認 ≥85%、Clip Offset、預設不勾＋全選不勾；無 chromaprint 自動視覺備援）。AI 語意比對不做（同類工具對照 Czkawka/dupeGuru/VDF 後裁決）。
 - v3.1.1：省資源掃描中動態切換（原只在 StartScan 讀一次）、保持喚醒縮小、Part x/y 階段顯示（Part 1 特徵掃描／Part 2 分組比對／Part 3 片段偵測）。
 - v3.1.2：副本 (1) 優先刪除（見 §2.2）、快取瘦身 codec v5（Small 32×32 4-bit packed、Color 48 raw bytes、gzip BestCompression、magic `PVCACHE3` 舊快取自動重建並 UI 提示；合成 3349 張 75MB→7.44MB）、篩選按鈕顯示組數（11 鈕與可見清單共用 predicate，0 組淡化不隱藏）。
 - v3.1.3：Part 3 卡死修復（配對剪枝粗掃先淘汰、視覺樣本每支只預抽一次 ≤24 幀、每檔硬 timeout 逾時 kill 只報告跳過、ffmpeg 上限 4 程序、逐檔進度＋檔名心跳）與停止無反應修復（停止獨立非同步、立即「停止中…」、cancel kill 進行中 ffmpeg、主程序保持 normal 優先權只降 ffmpeg 子程序、留 2 核給 UI；原整程序 below-normal 餓死 UI）。
@@ -14,7 +14,8 @@
 - v3.1.4：Part 3 效能修復（真機 28/554 已 13 分 41 秒，v3.1 全程 <10 分）：worker 核心數-2（上限 16，留 2 核 UI，省資源 gate 照常，原上限 4 太低）、指紋解碼上限前 600 秒＋首音軌 mono 11025Hz（600 秒後片段音訊找不到，文件明示）、MD5 相同影片共享一次指紋/樣本、指紋與視覺樣本 Phase A 後立即寫入 scan-cache（codec v6/PVCACHE4，舊快取重建一次）、視覺確認幀 hash 跨配對 memoise、±1 秒重試只在邊界相似度、已是候選的片段跳過 Phase B、進度加 ETA。icon（重疊卡片＋照片＋播放鈕，16–256 ICO）與 VersionInfo（ProductName/FileVersion 3.1.4/CompanyName Jason Wu/Copyright）以 goversioninfo 嵌入主程式與 install-ffmpeg.exe（resource_windows_amd64.syso，go:generate 可重產）。
 - v3.1.5：「開啟」按鈕照片/影片靜默失敗修復——rundll32 url.dll,FileProtocolHandler 對含空格/中文路徑失效且錯誤被吞，改 ShellExecuteW（寬字串路徑、錯誤碼回 UI 明示），開啟資料夾同路徑；VersionInfo 同步 3.1.5。
 - v3.1.6：「選擇資料夾」上次路徑已移動不存在時，Wails OpenDirectoryDialog 因 DefaultDirectory 不存在直接報錯、選取視窗不跳出；修法開 dialog 前 `existingDirOrFallback` 逐層往上找存在父目錄、全不存在退家目錄，掃描/保護資料夾共用同一 SelectFolder；VersionInfo 同步 3.1.6。
-- 版本歷程摘要：v1.x Python（退役）→ v2.0 Go+Wails → v2.2 Takeout JSON 日期 → v2.3 保留可改選 → v2.5 防睡眠/分批檢查點 → v2.6 分組效能 → v2.7 時間戳記優先 → v2.8 穩健保存 → v2.8.1 WebView2 快取共用 → v3.0 正式版 → v3.1 片段/GPS/截圖/損壞報告/BLAKE3 → v3.1.1 省資源動態/階段顯示 → v3.1.2 副本優先/快取瘦身/篩選組數 → v3.1.3 Part 3 timeout/停止修復 → v3.1.4 Part 3 效能/icon/版本資訊 → v3.1.5 開啟按鈕 ShellExecuteW 修復 → v3.1.6 選擇資料夾不存在路徑 fallback。
+- v3.2：文件合併定版（功能規格併入本檔 §11、Takeout SOP 併入 README.md 雙語對等、新增 MIT LICENSE）＋效能改善；核心行為凍結不變。
+- 版本歷程摘要：v1.x Python（退役）→ v2.0 Go+Wails → v2.2 Takeout JSON 日期 → v2.3 保留可改選 → v2.5 防睡眠/分批檢查點 → v2.6 分組效能 → v2.7 時間戳記優先 → v2.8 穩健保存 → v2.8.1 WebView2 快取共用 → v3.0 正式版 → v3.1 片段/GPS/截圖/損壞報告/BLAKE3 → v3.1.1 省資源動態/階段顯示 → v3.1.2 副本優先/快取瘦身/篩選組數 → v3.1.3 Part 3 timeout/停止修復 → v3.1.4 Part 3 效能/icon/版本資訊 → v3.1.5 開啟按鈕 ShellExecuteW 修復 → v3.1.6 選擇資料夾不存在路徑 fallback → v3.2 文件合併定版/效能改善。
 - 過渡版：Python v1.7.1（tkinter），功能完整但違反準則 10.1（onefile 解壓 `%TEMP%`、35MB、啟動 2–3 秒），不再以 Python 路線追求瘦身或啟動速度；語意比對（NPU）僅此版可用。
 - 舊 Go 備用版（`go-app/`，127.0.0.1 瀏覽器介面）已退役，違反禁瀏覽器規則。
 
@@ -27,7 +28,7 @@
 - 理由：以前備份可能開啟壓縮，畫質損失不可逆；日期正確性優先於解析度與檔案大小，錯日期會破壞歸檔。
 - 照片與影片統一排序（v3.1.2 修訂，Jason 2026-12-25「(1)(2) 都是不小心複製的副本優先刪除，除非 EXIF 真的是副本才完整」）：日期品質 → **EXIF 完整度**（tag 計數，副本 EXIF 更完整才保留副本）→ **非複製檔名** → 日期值（較早者優先）→ 解析度 →（影片時長）→ 檔案大小 → 清晰度 → 格式加分。日期品質：照片 EXIF／影片 container creation_time 最高、Takeout JSON sidecar 次之、無日期或無法解析最低。影片無 container 時間時讀 sidecar JSON（與照片相同）。
 - 複製尾綴偵測（engine `isCopyName`）：`(1)(2)` 無/有空格、`（N）`、`- 複製`、`副本`、`- Copy`、`_copy`；僅尾綴 1–3 位數字，`IMG(2024)` 與中段括號不算（v3.1.2 前只認 ` (1)` 有空格，Takeout `IMAG0176(1)` 漏偵測且檔名品質排大小之後，466KB 副本贏 462KB 原檔，真機截圖證據）。
-- 保留只是建議：組內每一張（含左邊保留）都有勾選框，使用者可改勾保留那張、取消候選，改保留右邊（例：已編輯版評分較高但想留原圖）；每組至少留一張，全勾會擋下提示；保留被移走後第一候選自動遞補為保留（v2.3）；預設只勾候選、保留不預勾，標籤顏色跟勾選狀態（勾=紅候選刪除、保留=綠、未勾候選=灰）；側欄總覽/照片/影片與篩選全部/只看照片/只看影片雙向連動（v2.4）。
+- 保留只是建議：組內每一張（含左邊保留）都有勾選框，使用者可改勾保留那張、取消候選，改保留右邊（例：已編輯版評分較高但想留原圖）；每組至少留一張，全勾會擋下提示；保留被移走後第一候選自動遞補為保留（v2.3）；預設只勾候選、保留不預勾，標籤顏色跟勾選狀態（勾=紅候選刪除、保留=綠、未勾候選=灰）；側欄開始掃描（總覽）/照片/影片與篩選全部/只看照片/只看影片雙向連動（v2.4，v3.2 總覽與開始掃描合併一項）。
 
 ### 2.3 相似度分級（不要改數字）
 - 100%：完全相同（檔案雜湊或感知雜湊一致）。
@@ -95,14 +96,14 @@
 
 - Eclipse 風格：左側側欄（寬 264px）+ 圓角卡片 + 深色為主。深色：背景 `#0F1115`、側欄 `#171A21`、卡片 `#1C1F27`、邊框 `#2A2E3A`、文字 `#E8EAF0`、次要文字 `#9AA0B0`、重點橘 `#FF8A00`。淺色同版面：背景 `#F5F5F7`、側欄/卡片 `#FFFFFF`、邊框 `#E5E5EA`、文字 `#1D1D1F`、次要文字 `#6E6E73`、重點橘 `#FF7A00`。
 - 右上角亮/暗切換 + 中文/EN 切換；切換後掃描結果不清空。按鈕圓角 12、扁平、無邊框；主按鈕橘色白字，次按鈕卡片色深色字。文字對比：深色背景主要文字用白色，次要文字不要太淺的灰（教訓：`#86868B` 在深青 `#007979` 上對比 1.45:1，看不清楚）。
-- 側欄項目：總覽、開始掃描、照片、影片（點照片只看照片組，點影片只看影片組）。參數常駐側欄底部（標題「參數」/ Parameters：主題、最低相似度、掃描範圍、省資源模式、完成後、ffmpeg、語言），值用短字串一行顯示、中英皆不換行，靜態列 + `textContent` 即時更新，不用點開設定頁。
+- 側欄項目：開始掃描（總覽合併頁：上方掃描設定、下方總覽統計）、照片、影片（點照片只看照片組，點影片只看影片組）。參數常駐側欄底部（標題「參數」/ Parameters：主題、最低相似度、掃描範圍、省資源模式、完成後、ffmpeg、語言），值用短字串一行顯示、中英皆不換行，靜態列 + `textContent` 即時更新，不用點開設定頁。
 - 排序：相似度高→低、可省空間大→小、組內張數多→少、檔名 A→Z。篩選（v3.1.2 起每鈕顯示「N 組」、與可見清單共用 predicate、0 組淡化不隱藏）：全部、100%、97–99%、90–97%、只看照片、只看影片、建議優先處理、只看無 EXIF、只看截圖、片段組、已忽略。
 - 高 DPI：WebView2 處理縮放；視窗預設 1280x820、最小 1100x700，內容可捲動，不寫死固定像素寬度。
 
 ## 7. 打包與版號
 
-- 目前版本：**v3.1.6（Wails）— By Jason Wu**。App 名稱統一 **PV Duplicate Cleaner**；視窗標題、側欄、README、exe 檔名、7z 檔名、裡面資料夾名一起改，不只改一個。
-- 打包格式 **7z**（LZMA2 最高壓縮，約 3.6MB，比 zip 小約 22%），現行交付檔 `PV-Duplicate-Cleaner-v3.1.6-plain.7z`，內容：`PV Duplicate Cleaner.exe`、`install-ffmpeg.exe`（手動備援）、`README.md`（使用者使用步驟與情境）；`design.md`（本檔）只進 GitHub repo，不進發行套件（Jason 2026-12-25 拍板）。舊版移入 `archive/`，專案根目錄只留現行版。
+- 目前版本：**v3.2（Wails）— By Jason Wu**。App 名稱統一 **PV Duplicate Cleaner**；視窗標題、側欄、README、exe 檔名、7z 檔名、裡面資料夾名一起改，不只改一個。
+- 打包格式 **7z**（LZMA2 最高壓縮，約 3.6MB，比 zip 小約 22%），現行交付檔 `PV-Duplicate-Cleaner-v3.2-plain.7z`，內容：`PV Duplicate Cleaner.exe`、`install-ffmpeg.exe`（手動備援）、`README.md`（使用者使用步驟與情境）；MIT `LICENSE` 全文內嵌兩支 exe（`--license` 查看）、檔案只進 GitHub repo，`design.md`（本檔）同樣只進 repo、不進發行套件（Jason 2026-12-25 拍板）。舊版移入 `archive/`，專案根目錄只留現行版。
 - 編譯（PowerShell，Windows；需求 Go 1.26+、Wails CLI v2.17.2）：`cd wails-app; wails build -platform windows/amd64 -clean -ldflags "-s -w" -trimpath`，成品 `build/bin/PV Duplicate Cleaner.exe`；arm64 改 `-platform windows/arm64`。安裝器：`go build -trimpath -ldflags "-s -w" -o install-ffmpeg.exe ./cmd/install-ffmpeg/`（Linux 交叉編譯 `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` 亦可）。
 - 建置：**無混淆 plain build**（2026-12-14 定案）：garble 混淆版未簽章 exe 被 Chrome 誤判病毒擋下（zip/7z 皆擋），改 plain 後使用者確認可下載；之後交付預設 plain 7z，不再用 `-obfuscated`/garble。plain exe 11,832,320 bytes（約 11.28 MiB），大於原約 10.6MB 上限，使用者已接受此交付。**不用 UPX、不用 PyInstaller**。Windows exe 只能在 Windows 實測視窗；Linux 只能編譯、驗證 PE 與大小、跑引擎測試。
 
@@ -112,13 +113,14 @@
 
 ## 9. 改版前測試
 
-- Go：`go vet ./...`、`go test ./...`；前端 JS：`node --check`。
-- 雜湊一致性：Go 版 dHash/aHash/pHash/顏色/清晰度與 Python 版相同，同一對照片相似度誤差 < 0.1。
-- 掃描：3 支 60 秒 HEVC 影片一組（99.1–99.5%）；損壞假 mp4 進 `video_failed` 且錯誤為真；全格式分組（`formats_test.go`）。
+- 靜態檢查：`go vet ./...`（Linux＋windows/amd64）、`go test ./...`、`gofmt -l` 乾淨、前端 `node --check frontend/main.js`、arm64 交叉編譯、7z 完整性。
+- 雜湊一致性：Go 版 dHash/aHash/pHash/顏色/清晰度與 Python 版相同，同一對照片相似度誤差 < 0.1；BLAKE3 exact 分組與舊版逐組一致（golden 對照）。
+- 掃描迴歸：3 支 60 秒 HEVC 影片一組（99.1–99.5%）；損壞假 mp4 進 `video_failed` 且錯誤為 ffmpeg 真實錯誤；全格式分組（`formats_test.go`）；3349 張分組 <10 秒、快取重掃命中率不退步；Reference/Ignore/日期衝突行為不變。
+- v3.1 功能（§11）：合成 60 秒影片＋10 秒裁段（重編碼、改解析度）成組且 offset 誤差 ≤1 秒、不同內容同長度不成組、無音訊計數正確；同 EXIF 時間＋GPS 不同壓縮成組、同時間不同 GPS 不成組、連拍 5 張同秒同地畫面不同不誤組、無 GPS 行為與舊版一致；截圖分類、損壞報告。
 - 移動：同名檔案不同子資料夾移動後都留下來（`_1`、`_2`）不覆蓋；移動後「開啟檔案」開新位置；還原不覆蓋、失敗可重試。
-- 版號同步：視窗標題、側欄、README、7z 檔名、裡面資料夾名。
-- Wails QA：`%TEMP%` 無殘留、關窗後無背景行程、plain build 不混淆（避免 Chrome/Defender 誤判）、冷啟動 <1 秒（Windows 實測）、100%/200% DPI 最小視窗完整顯示。
-- QA 細項（原 README 移入）：損壞假 mp4 進 video_failed 且錯誤為 ffmpeg 真實錯誤；同名檔不同子資料夾移動後 `_1`/`_2` 都留、移動後「開啟檔案」開新位置；掃描前後 `%TEMP%` 無 App 殘留；關窗後工作管理員無背景行程；exe 約 12MB（Wails GUI 上限 13MB）；前端 `node --check frontend/main.js`；`gofmt -l` 乾淨。
+- 版號同步：視窗標題、側欄、README、exe、7z 檔名、裡面資料夾名。
+- Wails QA：掃描前後 `%TEMP%` 無 App 殘留、關窗後工作管理員無背景行程、plain build 不混淆（避免 Chrome/Defender 誤判）、exe 約 12MB（Wails GUI 上限 13MB）、冷啟動 <1 秒（Windows 實測）、100%/200% DPI 最小視窗完整顯示。
+- 真機未測明列（合成測試只標已驗證範圍，不宣稱修好）：片段偵測在 Jason 真實影片庫的命中/誤判、DPI、冷啟動。
 
 ## 10. 開發準則（2026-12-11，硬性規範）
 
@@ -180,3 +182,71 @@
   - 長篇細節或次要資訊一律使用原生 `<details>` 與 `<summary>` 標籤實作摺疊（預設收合次要項、展開重點項），減少手寫開關狀態 JS 與捲動長度。
 - 資源內嵌與快速部署紀律：零外部建置依賴，不使用 React / Vue 編譯鏈或外部 CDN，確保離線本機開啟、Wails 內嵌與 GitHub Pages 部署皆開箱即用。
 - 對話與微調輸出規則（防省略與省 Token）：當使用者要求「新增、修改內容或調整資料」時，**僅輸出更新後的 `<script id="app-data" type="application/json">...</script>` 完整區塊**（嚴禁使用 `// ... 略` 省略資料），除非明確要求修改版面樣式或渲染邏輯，否則**禁止重複輸出 CSS 與 JS 程式碼**。
+
+## 11. v3.1 功能規格（2026-12-25 Jason 拍板 P1＋P2，已實作）
+
+依據：GitHub 同類工具對照（Czkawka/Krokiet、dupeGuru、Video Duplicate Finder）＋ §2 核心規則、§10.1 開發準則。原則：v3.0 核心行為凍結不動（相似度分級 100/97–99/90–97、時間戳記優先、永不直接刪除、Reference/Ignore/再驗證/manifest、快取、WebView2 LocalAppData）；只加偵測與報告，不改刪除語意；一次一變因、逐項迴歸。目標排序：安全＞簡潔＞快速，錯誤影響封頂「只列組／只報告／預設不勾」，新設定項上限 1 個（片段偵測開/關），其餘零設定。
+
+| 優先 | 功能 | 來源 |
+|---|---|---|
+| P1 | 影片部分片段偵測 | Video Duplicate Finder audio fingerprint + visual confirm |
+| P1 | EXIF 時間＋GPS 同組比對 | senl-1/photo-cleanup `--exif-match` 概念 |
+| P2 | 截圖／文件照片偵測分類 | photo-cleanup screenshot detection 概念 |
+| P2 | 損壞檔／空檔／錯誤副檔名報告 | Czkawka broken files / bad extensions |
+| P2 | BLAKE3 取代 MD5（exact hash） | Czkawka/DupeDoctor 實務 |
+
+不做：AI embedding（§5 已定 Wails 暫緩、CGO 衝突）、空資料夾清理、EXIF 清除、影片轉檔（偏離定位、改原檔風險）。
+
+### 11.1 影片部分片段偵測（P1）
+
+- 問題：整支比對（最多 4 格順序/最佳匹配）抓不到手機剪輯片段、Live Photo 影片段、螢幕錄影裁段——與原片時長差異大，永遠不成組。
+- 第二階段（optional pass，預設開、可關）：整支比對完成後，對未成組或跨組影片做片段比對；只新增配對，不移除既有分組（VDF 原則）。進度 Stage="partial-clip"（UI 顯示 Part 3/3），done/total＋ETA、可中斷回部分結果。
+- 候選產生（音訊指紋）：ffmpeg 抽音訊 → chroma 指紋（ffmpeg `chromaprint` muxer）；滑動視窗 Hamming 相似度比對，門檻：片段/原片時長比 ≥10%、音訊相似 ≥80%。指紋解碼上限前 600 秒（v3.1.4，600 秒後片段音訊找不到、文件明示），結果入快取（key 同 §3 路徑+大小+mtime），重掃免重算。
+- 視覺確認：音訊命中後，在 offset 處抽格與片段抽格比對，frame 相似 ≥85% 才成組；無音訊影片跳過並計數回報（不靜默）。
+- 無音訊備援（視覺 offset）：音訊路徑不可用時，對時長比 ≤50% 的影片對，以短片 3 格在長片均勻取樣格中找一致 offset 的連續命中（≥2 格、offset 偏差 ≤1 秒）才成組。成本高，只在音訊不可用且使用者開啟時跑；預設關。ffmpeg 無 chromaprint 時自動走視覺備援，不新增外部下載。
+- 結果標示：組別標「片段」徽章，候選列顯示 Clip Offset（片段在原片起始秒數）；相似度欄顯示視覺確認分數，分級沿用 §2.3（≥97 幾乎相同、90–97 手動審核、<90 不列）。
+- 保留排序不變（§2.2 時間戳記優先）；片段組預設候選不勾（片段可能是刻意剪輯，人工確認），全選候選不勾片段組——比照日期衝突組規則。
+- 效能細節（配對剪枝、timeout、worker 核心數-2、指紋快取即時寫入、memoise）見 §1 v3.1.3/v3.1.4；驗證見 §9。
+
+### 11.2 EXIF 時間＋GPS 同組比對（P1）
+
+- 問題：原圖與分享壓縮版（LINE/FB 下載）phash 距離可能落在 90 以下或被日期守門降級漏組；同瞬間同地點是強證據。
+- 照片特徵含 GPS（EXIF GPSLatitude/Longitude，唯讀）；無 GPS 不參與本路徑。
+- 成組條件（同時成立）：拍攝時間差 ≤2 秒（EXIF 或 Takeout JSON 日期，來源品質標示）＋ GPS 距離 ≤50 公尺 ＋ phash 距離在寬鬆門檻內（p≤16，防連拍不同張誤組）。
+- 與 §2.4 日期守門關係：本路徑是守門的例外通道——時間相同本就不觸發守門；時間差 1–2 秒且 GPS 相同者標「同時同地」徽章，相似度顯示 phash 分數，分級沿用 §2.3，90–97 仍只手動審核。
+- 連拍保護：同秒多張連拍 GPS 相同是常態，phash 寬鬆門檻不可再放寬；組內 >2 張且 phash 兩兩距離大者拆組不合併（representative 分組既有邏輯不動，只加候選邊；候選邊先以時間窗索引避免 O(n²) 擴大）。
+- 驗證見 §9。
+
+### 11.3 截圖／文件照片偵測分類（P2）
+
+- 分類標籤（不影響分組與刪除語意）：符合任二項標「截圖」——無 EXIF 且無 Takeout JSON、檔名含 Screenshot/截圖/IMG_ 且尺寸等於常見螢幕解析度、PNG 且無相機 EXIF。
+- 篩選「只看截圖」；總覽顯示截圖張數與總大小。預設不自動勾選（截圖可能是重要紀錄），使用者自行全選。與「只看無 EXIF」並存，不合併語意。
+
+### 11.4 損壞檔／空檔／錯誤副檔名報告（P2）
+
+- 掃描順便產出報告區（只報告、不進待刪除流程）：0 byte 空檔、解碼失敗照片（video_failed 擴及照片，附真實錯誤）、副檔名與內容不符（magic bytes 判斷，如 .jpg 實為 PNG）。
+- 報告可匯出 CSV（併入 duplicate-report）。損壞檔不參與分組、不計入可省空間；UI 明示數量，點開看清單與錯誤原因（錯誤透明化 §10.1）。誤報損壞（特殊格式解碼失敗）只影響報告檢視，使用者可忽略。
+
+### 11.5 BLAKE3 取代 MD5（P2）
+
+- exact hash 改 BLAKE3（純 Go 實作、免 CGO，符合 §10.1）；MD5 保留讀取相容：Ignore 清單 key 與 manifest 欄位過渡期雙寫（BLAKE3 為主、MD5 欄位保留），下一版再評估移除。遷移錯誤最壞是舊 ignore 失效重複打擾，不誤刪；雙寫＋golden 對照擋（§9）。
+- 快取 codec 版本升級時舊快取自動重建、UI 提示重掃（現行 codec 見 §1）。
+
+### 11.6 介面變更（最小化）
+
+- 側欄參數新增一行：「片段偵測 開/關」（預設開）；其餘新功能零設定（專家預設）。
+- 篩選新增：只看截圖、片段組；徽章：片段、同時同地、截圖。
+- 報告區：掃描完成摘要卡「損壞/空檔 N 個」入口。
+- 中英雙語同步；參數列不換行（§6 既有規則）。
+
+### 11.7 安全／快速／簡潔評估
+
+| 功能 | 安全影響 | 錯誤影響與防護 | 速度影響 | 簡潔影響 |
+|---|---|---|---|---|
+| BLAKE3 | 無（exact 判定等價） | 快取/Ignore key 遷移錯誤→舊 ignore 失效重複打擾，不誤刪；雙寫+golden 對照擋 | 大檔 hash 數倍快；小檔無感 | 無 UI 變更 |
+| EXIF GPS 同組 | 中：連拍誤組風險 | 三條件+phash 門檻+90–97 手動審核；誤組只多列組、不自動勾刪（97+ 才預勾且日期同瞬間） | GPS 解析 negligible；候選邊先以時間窗索引避免 O(n²) 擴大 | 徽章一枚 |
+| 截圖分類 | 無（只標籤篩選） | 誤標只影響篩選檢視，不影響分組/勾選預設 | negligible | 篩選+1 |
+| 損壞報告 | 無（只報告） | 誤報損壞（特殊格式解碼失敗）→ 明示錯誤原因、使用者可忽略；不進待刪除 | 掃描順帶，negligible | 摘要卡入口+1 |
+| 片段偵測 | 中高：片段誤判為重複 | 預設不勾、全選不勾、視覺確認≥85%、標 offset 供人工核對；誤判後果=多列一組待人工確認，不自動移動 | 最貴：音訊抽取+指紋；只跑未成組影片、快取指紋、可關、可中斷、ETA | 參數+1 行、徽章一枚 |
+
+結論：五項皆可做，風險皆以「只列組/只報告/預設不勾」封頂，錯誤影響不觸及自動移動。實作順序（一次一變因）：BLAKE3＋快取 codec → EXIF GPS → 截圖分類＋損壞報告 → 片段偵測 → UI 整合打包。

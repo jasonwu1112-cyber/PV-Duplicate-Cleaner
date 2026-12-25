@@ -233,7 +233,13 @@ func parseExifDate(s string) (time.Time, bool) {
 // Photo EXIF and video container creation_time are top tier, Takeout
 // sidecar JSON next, anything unparseable counts as no date.
 func dateQuality(date, source string) (quality int, unix int64) {
-	t, ok := parseExifDate(date)
+	return dateQualityParsed(func() (time.Time, bool) { return parseExifDate(date) }, source)
+}
+
+// dateQualityParsed is dateQuality with the parse supplied by the
+// caller (Photo.parsedDate caches it across grouping comparisons).
+func dateQualityParsed(parse func() (time.Time, bool), source string) (quality int, unix int64) {
+	t, ok := parse()
 	if !ok {
 		return 0, 0
 	}

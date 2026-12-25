@@ -15,6 +15,14 @@ import (
 var assets embed.FS
 
 func main() {
+	// --license prints the embedded MIT license and exits (no GUI).
+	for _, arg := range os.Args[1:] {
+		if arg == "--license" {
+			println(licenseText)
+			return
+		}
+	}
+
 	// Create an instance of the app structure
 	app := NewApp()
 
@@ -39,7 +47,7 @@ func main() {
 
 	// Create application with options
 	err := wails.Run(&options.App{
-		Title:     "PV Duplicate Cleaner v3.1.6 — By Jason Wu",
+		Title:     "PV Duplicate Cleaner v3.2 — By Jason Wu",
 		Width:     1280,
 		Height:    820,
 		MinWidth:  1100,

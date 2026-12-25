@@ -1,15 +1,15 @@
-// PV Duplicate Cleaner v3.1.6 — frontend (plain JS, no build step)
+// PV Duplicate Cleaner v3.2 — frontend (plain JS, no build step)
 // Talks to Go through the generated bindings in ./wailsjs/go/main/App.js
 // and receives scan events through ./wailsjs/runtime/runtime.js
 import * as App from './wailsjs/go/main/App.js';
-import { EventsOn } from './wailsjs/runtime/runtime.js';
+import { EventsOn, BrowserOpenURL } from './wailsjs/runtime/runtime.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
 
 const I18N = {
   zh: {
-    nav_dashboard: '總覽', nav_scan: '開始掃描', nav_photos: '照片', nav_videos: '影片', nav_settings: '參數',
+    nav_scan: '開始掃描', nav_photos: '照片', nav_videos: '影片', nav_settings: '參數',
     folder_ph: '請選擇要掃描的資料夾…', browse: '選擇資料夾', start_ai: '開始 AI 掃描', stop: '停止', stopping: '停止中…',
     min_sim: '最低相似度', scan_all: '全部（照片＋影片）', scan_photo: '只掃照片', scan_video: '只掃影片', scan_all_short: '全部', scan_photo_short: '只掃照片', scan_video_short: '只掃影片', ffmpeg_short_ok: '已安裝', ffmpeg_short_missing: '未安裝', eco: '省資源模式（限 CPU / 定期釋放記憶體）',
     install_ffmpeg: '安裝 ffmpeg', ffmpeg_selftest: '自我檢測',
@@ -57,9 +57,10 @@ const I18N = {
     moved_skipped: '以下檔案因變更/不存在/受保護被跳過，未移動：\n{list}',
     manifest_at: '操作清單：{path}',
     err_title: '發生錯誤', ok: 'OK',
+    about_title: '關於', about_body: '找出重複的照片與影片，感知雜湊比對重新壓縮、縮放、旋轉的副本。永不直接刪除——只把勾選的檔案移動到待刪除資料夾，確認後由你自行清空。v3.2 · MIT 授權',
   },
   en: {
-    nav_dashboard: 'Dashboard', nav_scan: 'Start Scan', nav_photos: 'Photos', nav_videos: 'Videos', nav_settings: 'Parameters',
+    nav_scan: 'Start Scan', nav_photos: 'Photos', nav_videos: 'Videos', nav_settings: 'Parameters',
     folder_ph: 'Choose a folder to scan…', browse: 'Browse', start_ai: 'Start AI Scan', stop: 'Stop', stopping: 'Stopping…',
     min_sim: 'Min similarity', scan_all: 'All (photos + videos)', scan_photo: 'Photos only', scan_video: 'Videos only', scan_all_short: 'All', scan_photo_short: 'Photos only', scan_video_short: 'Videos only', ffmpeg_short_ok: 'Installed', ffmpeg_short_missing: 'Not installed', eco: 'Eco mode (limit CPU / release memory regularly)',
     install_ffmpeg: 'Install ffmpeg', ffmpeg_selftest: 'Self-Test',
@@ -107,6 +108,7 @@ const I18N = {
     moved_skipped: 'Skipped (changed, missing, or protected), not moved:\n{list}',
     manifest_at: 'Manifest: {path}',
     err_title: 'Error', ok: 'OK',
+    about_title: 'About', about_body: 'Finds duplicate photos and videos, matching recompressed, resized, or rotated copies by perceptual hash. Never deletes directly — checked files are only moved to a review folder for you to empty after confirming. v3.2 · MIT License',
   },
 };
 
@@ -114,7 +116,7 @@ const state = {
   lang: 'zh', theme: 'dark',
   settings: { folder: '', minSim: 97, scanMode: 'all', eco: false, afterAction: 'awake', cacheDisabled: false, referenceDirs: [], partialClipDisabled: false }, broken: [],
   groups: [], summary: null,
-  view: 'dashboard', filter: 'all', sort: 'sim',
+  view: 'scan', filter: 'all', sort: 'sim',
   scanning: false, parts: 3, ffmpeg: { available: false }, scanStart: 0, elapsedTimer: null,
 };
 
@@ -149,6 +151,7 @@ function setLang(lang) {
   applyI18n();
   persistSettings();
 }
+$('#repoLink').addEventListener('click', () => BrowserOpenURL('https://github.com/jasonwu1112-cyber/PV-Duplicate-Cleaner'));
 $('#themeBtn').addEventListener('click', () => setTheme(state.theme === 'dark' ? 'light' : 'dark'));
 $('#langBtn').addEventListener('click', () => setLang(state.lang === 'zh' ? 'en' : 'zh'));
 
@@ -175,10 +178,10 @@ $$('.nav button').forEach((b) => {
     b.classList.add('active');
     const v = b.dataset.view;
     state.view = v;
-    if (v === 'scan') { $('#folderInput').focus(); window.scrollTo(0, 0); $('#content').scrollTop = 0; }
+    // Merged overview+scan page: scan controls on top, summary below.
+    if (v === 'scan') { state.filter = 'all'; syncFilterPills(); renderGroups(); $('#folderInput').focus(); window.scrollTo(0, 0); $('#content').scrollTop = 0; }
     if (v === 'photos') { state.filter = 'photo'; syncFilterPills(); renderGroups(); }
     if (v === 'videos') { state.filter = 'video'; syncFilterPills(); renderGroups(); }
-    if (v === 'dashboard') { state.filter = 'all'; syncFilterPills(); renderGroups(); }
   });
 });
 
@@ -384,7 +387,7 @@ function syncFilterPills() {
 $$('.pill').forEach((p) => p.addEventListener('click', () => {
   state.filter = p.dataset.filter;
   syncFilterPills();
-  const navFor = { all: 'dashboard', photo: 'photos', video: 'videos' }[state.filter];
+  const navFor = { all: 'scan', photo: 'photos', video: 'videos' }[state.filter];
   if (navFor) {
     state.view = navFor;
     $$('.nav button').forEach((x) => x.classList.toggle('active', x.dataset.view === navFor));

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -94,6 +95,14 @@ type Photo struct {
 	// invalidation and move-time revalidation (v2.8).
 	ModTime  int64
 	Variants []PhotoVariant
+	// Lazy parsed-Date cache (v3.2): grouping compares each photo
+	// against every representative, and time.Parse per pair was a
+	// measurable slice of ClassifyPhoto. Keyed by the Date string so
+	// a changed Date re-parses. Not safe for concurrent Classify on
+	// the same Photo (grouping is single-threaded).
+	dateCacheFor string
+	dateCache    time.Time
+	dateCacheOK  bool
 	// Color is the base image's colour signature.
 	Color [48]float64
 }
@@ -192,7 +201,7 @@ func (p *Photo) KeepScore() KeepScore {
 	case ".png", ".tif", ".tiff":
 		fmtBonus = 20
 	}
-	dq, dUnix := dateQuality(p.Date, p.DateSource)
+	dq, dUnix := dateQualityParsed(p.parsedDate, p.DateSource)
 	return KeepScore{
 		DateQuality: dq,
 		ExifScore:   p.exifCompleteness(),
@@ -203,6 +212,15 @@ func (p *Photo) KeepScore() KeepScore {
 		Sharp:       p.Sharp,
 		Bonus:       fmtBonus,
 	}
+}
+
+// parsedDate returns parseExifDate(p.Date), cached by Date string.
+func (p *Photo) parsedDate() (time.Time, bool) {
+	if p.dateCacheFor != p.Date {
+		p.dateCache, p.dateCacheOK = parseExifDate(p.Date)
+		p.dateCacheFor = p.Date
+	}
+	return p.dateCache, p.dateCacheOK
 }
 
 // Resolution returns "WxH" for display.
@@ -243,14 +261,12 @@ func LoadPhoto(path string) (*Photo, error) {
 		Ext:     strings.ToLower(filepath.Ext(path)),
 		ModTime: fi.ModTime().UnixNano(),
 	}
-	rgb, err := decodePhoto(data, p.Ext, path)
-	if err != nil {
-		return nil, fmt.Errorf("cannot decode %s: %w", path, err)
-	}
 	// EXIF: orientation (transpose first, like Pillow's exif_transpose)
 	// and capture time. JPEG only; other formats have no EXIF here.
 	p.BadExt = magicMismatch(data, p.Ext)
-	if p.Ext == ".jpg" || p.Ext == ".jpeg" || p.Ext == ".jfif" {
+	orientation := 1
+	isJPEG := p.Ext == ".jpg" || p.Ext == ".jpeg" || p.Ext == ".jfif"
+	if isJPEG {
 		ex := parseExif(data)
 		p.Date = ex.date
 		p.GPSLat, p.GPSLon, p.HasGPS = ex.gpsLat, ex.gpsLon, ex.hasGPS
@@ -258,9 +274,41 @@ func LoadPhoto(path string) (*Photo, error) {
 		if p.Date != "" {
 			p.DateSource = "exif"
 		}
-		if ex.orientation != 1 {
-			rgb = applyOrientation(rgb, ex.orientation)
+		orientation = ex.orientation
+	}
+	var rgb *rgbImage
+	if isJPEG {
+		// Fused path (v3.2): a large YCbCr JPEG goes straight from the
+		// decoded planes to the <=768px hashing intermediate, skipping
+		// the full-resolution RGB buffer and orientation copy. Output
+		// pixels are bit-identical to decode+orient+downscale (see
+		// downscaleYCbCr); anything else takes the original path.
+		img, derr := jpeg.Decode(bytes.NewReader(data))
+		if derr != nil {
+			return nil, fmt.Errorf("cannot decode %s: %w", path, derr)
 		}
+		if yc, ok := img.(*image.YCbCr); ok {
+			if small, ow, oh, fused := downscaleYCbCr(yc, orientation, hashMaxDim); fused {
+				rgb = small
+				p.Width, p.Height = ow, oh
+			}
+		}
+		if rgb == nil {
+			rgb = imageToRGB(img)
+			if orientation != 1 {
+				rgb = applyOrientation(rgb, orientation)
+			}
+			p.Width, p.Height = rgb.w, rgb.h
+			rgb = downscaleToFit(rgb, hashMaxDim)
+		}
+	} else {
+		var derr error
+		rgb, derr = decodePhoto(data, p.Ext, path)
+		if derr != nil {
+			return nil, fmt.Errorf("cannot decode %s: %w", path, derr)
+		}
+		p.Width, p.Height = rgb.w, rgb.h
+		rgb = downscaleToFit(rgb, hashMaxDim)
 	}
 	if p.Date == "" {
 		// No EXIF date (screenshot, AVIF/HEIC, edited copy): fall back
@@ -269,13 +317,10 @@ func LoadPhoto(path string) (*Photo, error) {
 			p.Date, p.DateSource = d, "json"
 		}
 	}
-	p.Width, p.Height = rgb.w, rgb.h
-	p.Screenshot = isScreenshot(path, p.Ext, p.Width, p.Height, p.DateSource)
 	// Hash on a ≤768px intermediate (see hashMaxDim in image.go);
-	// Width/Height above keep the original dimensions so keep-score
-	// resolution ranking still uses the real size.
-	rgb = downscaleToFit(rgb, hashMaxDim)
-	p.Color = colorSig(rgb)
+	// Width/Height above keep the original (oriented) dimensions so
+	// keep-score resolution ranking still uses the real size.
+	p.Screenshot = isScreenshot(path, p.Ext, p.Width, p.Height, p.DateSource)
 	gray := toGray(rgb)
 	p.Sharp = sharpness(gray)
 
@@ -304,6 +349,9 @@ func LoadPhoto(path string) (*Photo, error) {
 	for _, v := range views {
 		p.Variants = append(p.Variants, hashVariant(v))
 	}
+	// Base colour signature is variant 0's (same image); the old code
+	// computed colorSig(rgb) a second time (v3.2).
+	p.Color = p.Variants[0].Color
 	return p, nil
 }
 
@@ -459,6 +507,91 @@ func ycbcrToRGB(im *image.YCbCr) *rgbImage {
 	return out
 }
 
+// downscaleYCbCr is the fused large-JPEG path (v3.2): YCbCr planes ->
+// EXIF orientation -> area-average downscale to maxDim, in one gather
+// loop, without materialising the full-resolution RGB image (36MB at
+// 12MP) or an orientation copy of it. It returns ok=false when the
+// image needs no downscale (native-resolution hashing must stay on
+// the original path) or has a non-zero origin (the original chroma
+// handling assumes Min==(0,0); keep that quirk on the old path).
+//
+// Bit-exactness vs ycbcrToRGB + applyOrientation + downscaleToFit:
+// chroma planes come from the same fancyUpsample, per-pixel RGB uses
+// the same integer formula and clamp, area weights come from the same
+// makeAreaAxis values, and accumulation iterates output pixels then
+// window rows/cols in the same order. Only the memory traffic moves.
+func downscaleYCbCr(im *image.YCbCr, orientation, maxDim int) (out *rgbImage, ow, oh int, ok bool) {
+	b := im.Bounds()
+	if b.Min.X != 0 || b.Min.Y != 0 {
+		return nil, 0, 0, false
+	}
+	w, h := b.Dx(), b.Dy()
+	ow, oh = w, h
+	if orientation >= 5 && orientation <= 8 {
+		ow, oh = h, w
+	}
+	if ow <= maxDim && oh <= maxDim {
+		return nil, 0, 0, false
+	}
+	scale := float64(maxDim) / float64(max(ow, oh))
+	outW := max(1, int(float64(ow)*scale+0.5))
+	outH := max(1, int(float64(oh)*scale+0.5))
+	cb := fancyUpsample(im.Cb, im.CStride, im.SubsampleRatio, w, h)
+	cr := fancyUpsample(im.Cr, im.CStride, im.SubsampleRatio, w, h)
+	xAxis := makeAreaAxis(ow, outW)
+	yAxis := makeAreaAxis(oh, outH)
+	out = &rgbImage{w: outW, h: outH, px: make([]uint8, outW*outH*3)}
+	// srcOf maps an oriented pixel (x, y) back to source coordinates,
+	// inverting applyOrientation exactly for tags 1-8.
+	srcOf := func(x, y int) (int, int) {
+		switch orientation {
+		case 2:
+			return w - 1 - x, y
+		case 3:
+			return w - 1 - x, h - 1 - y
+		case 4:
+			return x, h - 1 - y
+		case 5:
+			return y, x
+		case 6:
+			return y, h - 1 - x
+		case 7:
+			return w - 1 - y, h - 1 - x
+		case 8:
+			return w - 1 - y, x
+		default: // 1 or unknown: no change
+			return x, y
+		}
+	}
+	for oy := 0; oy < outH; oy++ {
+		yStart := yAxis.starts[oy]
+		for ox := 0; ox < outW; ox++ {
+			xStart := xAxis.starts[ox]
+			var rSum, gSum, bSum, wSum float64
+			for yi, wy := range yAxis.weights[oy] {
+				yo := yStart + yi
+				for xi, wx := range xAxis.weights[ox] {
+					sx, sy := srcOf(xStart+xi, yo)
+					ci := sy*w + sx
+					yy1 := int32(im.Y[sy*im.YStride+sx]) * 0x10101
+					cb1 := int32(cb[ci]) - 128
+					cr1 := int32(cr[ci]) - 128
+					wt := wx * wy
+					rSum += float64(clamp8((yy1+91881*cr1)>>16)) * wt
+					gSum += float64(clamp8((yy1-22554*cb1-46802*cr1)>>16)) * wt
+					bSum += float64(clamp8((yy1+116130*cb1)>>16)) * wt
+					wSum += wt
+				}
+			}
+			o := (oy*outW + ox) * 3
+			out.px[o] = uint8(rSum/wSum + 0.5)
+			out.px[o+1] = uint8(gSum/wSum + 0.5)
+			out.px[o+2] = uint8(bSum/wSum + 0.5)
+		}
+	}
+	return out, ow, oh, true
+}
+
 // fancyUpsample upsamples one chroma plane (Cb or Cr) to full Y
 // resolution with libjpeg's fancy (triangle) filter: each output sample
 // is a 3/4 + 1/4 blend of its two nearest input samples, with the edge
@@ -539,53 +672,109 @@ func clamp8(v int32) uint8 {
 // Classification
 // ---------------------------------------------------------------------------
 
-// hashDistances returns only the minimum pHash/dHash/aHash distances
-// over all variant pairs (no colour/pixel work). ClassifyPhoto uses it
-// as an exact pre-filter before paying for BestDistances.
-func hashDistances(a, b *Photo) (p, d, ah int) {
+// variantHashes is the compact (pHash, dHash, aHash) triple per
+// variant. Grouping compares each photo against every representative;
+// iterating PhotoVariant structs (Color [48]float64 + Small header,
+// ~424B stride) by value copied hundreds of bytes per pair and
+// scattered the hashes across cache lines. The compact form is
+// 24B/variant contiguous (v3.2).
+type variantHashes [][3]uint64
+
+func hashesOf(p *Photo) variantHashes {
+	hs := make(variantHashes, len(p.Variants))
+	for i := range p.Variants {
+		v := &p.Variants[i]
+		hs[i] = [3]uint64{v.PHash, v.DHash, v.AHash}
+	}
+	return hs
+}
+
+// hashDistancesH returns the minimum pHash/dHash/aHash distances over
+// all variant pairs (no colour/pixel work).
+func hashDistancesH(ha, hb variantHashes) (p, d, ah int) {
 	p, d, ah = 64, 64, 64
-	for _, v1 := range a.Variants {
-		for _, v2 := range b.Variants {
-			if n := Hamming(v1.PHash, v2.PHash); n < p {
+	for _, v1 := range ha {
+		for _, v2 := range hb {
+			if n := Hamming(v1[0], v2[0]); n < p {
 				p = n
 			}
-			if n := Hamming(v1.DHash, v2.DHash); n < d {
+			if n := Hamming(v1[1], v2[1]); n < d {
 				d = n
 			}
-			if n := Hamming(v1.AHash, v2.AHash); n < ah {
+			if n := Hamming(v1[2], v2[2]); n < ah {
 				ah = n
 			}
 		}
+		if p == 0 && d == 0 && ah == 0 {
+			break // cannot improve
+		}
 	}
 	return p, d, ah
+}
+
+func hashDistances(a, b *Photo) (p, d, ah int) {
+	return hashDistancesH(hashesOf(a), hashesOf(b))
+}
+
+// hashGatePassesH is ClassifyPhoto's exact pre-filter with early
+// exit (v3.2): the gate passes iff bp<=10 and (bd<=14 or
+// (bp<=5 && bah<=6)). Minima only decrease as pairs are scanned, so
+// once a passing combination is reached it stays passing and the
+// remaining pairs cannot change the verdict. A failing verdict still
+// requires the full scan, exactly as before.
+func hashGatePassesH(ha, hb variantHashes) bool {
+	bp, bd, bah := 64, 64, 64
+	for _, v1 := range ha {
+		for _, v2 := range hb {
+			if n := Hamming(v1[0], v2[0]); n < bp {
+				bp = n
+			}
+			if n := Hamming(v1[1], v2[1]); n < bd {
+				bd = n
+			}
+			if n := Hamming(v1[2], v2[2]); n < bah {
+				bah = n
+			}
+			if bp <= 10 && (bd <= 14 || (bp <= 5 && bah <= 6)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // BestDistances returns the minimum pHash / dHash / aHash distances, colour
 // distance and pixel difference over all variant pairs, exactly like
 // Python's best_distances.
 func BestDistances(a, b *Photo) (p, d, ah int, color, pix float64) {
-	bestP, bestD, bestA := 64, 64, 64
+	p, d, ah = hashDistancesH(hashesOf(a), hashesOf(b))
+	color, pix = bestColorPix(a, b)
+	return p, d, ah, color, pix
+}
+
+// bestColorPix returns the minimum colour distance and pixel
+// difference over all variant pairs. Each pair's diff is capped at
+// the running best (exact prune, see meanAbsDiffCapped): a pair that
+// cannot beat the current minimum stops early, and the returned
+// minima are identical to the uncapped computation (v3.2).
+func bestColorPix(a, b *Photo) (color, pix float64) {
 	bestColor, bestPix := 1.0, 1.0
-	for _, v1 := range a.Variants {
-		for _, v2 := range b.Variants {
-			if n := Hamming(v1.PHash, v2.PHash); n < bestP {
-				bestP = n
-			}
-			if n := Hamming(v1.DHash, v2.DHash); n < bestD {
-				bestD = n
-			}
-			if n := Hamming(v1.AHash, v2.AHash); n < bestA {
-				bestA = n
-			}
-			if c := meanAbsDiff(v1.Color[:], v2.Color[:]); c < bestColor {
+	for i := range a.Variants {
+		v1 := &a.Variants[i]
+		for j := range b.Variants {
+			v2 := &b.Variants[j]
+			if c := meanAbsDiffCapped(v1.Color[:], v2.Color[:], bestColor); c < bestColor {
 				bestColor = c
 			}
-			if px := meanAbsDiffBytes(v1.Small, v2.Small); px < bestPix {
+			if px := meanAbsDiffBytesCapped(v1.Small, v2.Small, bestPix); px < bestPix {
 				bestPix = px
 			}
 		}
+		if bestColor == 0 && bestPix == 0 {
+			break
+		}
 	}
-	return bestP, bestD, bestA, bestColor, bestPix
+	return bestColor, bestPix
 }
 
 // Tier constants, same as the Python engine.
@@ -601,6 +790,12 @@ const (
 // photos have EXIF capture times and they differ, a duplicate is
 // downgraded to similar (burst shots are not the same photo).
 func ClassifyPhoto(a, b *Photo) (tier, reason string, sim float64) {
+	return classifyPhotoH(a, b, hashesOf(a), hashesOf(b))
+}
+
+// classifyPhotoH is ClassifyPhoto with precomputed compact variant
+// hashes (grouping reuses each representative's across comparisons).
+func classifyPhotoH(a, b *Photo, ha, hb variantHashes) (tier, reason string, sim float64) {
 	if exactHashEqual(a.Blake3, b.Blake3, a.MD5, b.MD5) {
 		return TierExact, "檔案完全相同（相似度 100%）", 100.0
 	}
@@ -608,7 +803,7 @@ func ClassifyPhoto(a, b *Photo) (tier, reason string, sim float64) {
 	// groups originals with share-compressed copies the hash gates miss.
 	// Burst protection is the phash gate; similarity still decides
 	// pre-checking in the UI (90–97 manual review).
-	if ok, sim := samePlaceMatch(a, b); ok {
+	if ok, sim := samePlaceMatchH(a, b, ha, hb); ok {
 		return TierDuplicate, fmt.Sprintf("同時同地（EXIF 時間差≤2秒、GPS≤50m，相似度 %s%%）", formatFloat1(sim)), sim
 	}
 	// Hash pre-filter (v2.6): every duplicate/similar path below needs
@@ -618,14 +813,14 @@ func ClassifyPhoto(a, b *Photo) (tier, reason string, sim float64) {
 	// stall at 100% for minutes. The gate is exact: pairs that pass it
 	// still go through the full BestDistances, so classification results
 	// are identical to the unfiltered version.
-	bp, bd, bah := hashDistances(a, b)
-	if bp > 10 || (bd > 14 && !(bp <= 5 && bah <= 6)) {
+	if !hashGatePassesH(ha, hb) {
 		return TierNone, "", 0
 	}
-	p, d, ah, color, pix := BestDistances(a, b)
+	p, d, ah := hashDistancesH(ha, hb)
+	color, pix := bestColorPix(a, b)
 	sim = SimilarityPct(p, d, ah, color, pix)
-	da, daOK := parseExifDate(a.Date)
-	db, dbOK := parseExifDate(b.Date)
+	da, daOK := a.parsedDate()
+	db, dbOK := b.parsedDate()
 	timeDiffers := daOK && dbOK && !da.Equal(db)
 	dup := func(r string) (string, string, float64) {
 		if timeDiffers {

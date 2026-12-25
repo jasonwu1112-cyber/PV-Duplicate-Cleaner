@@ -275,21 +275,24 @@ func (v *Video) loadFrames() {
 	if v.Duration > 0 {
 		mid = strconv.FormatFloat(v.Duration/2, 'f', -1, 64)
 	}
+	// -threads 1 -filter_threads 1 (v3.2): extraction already runs
+	// up to 8 ffmpeg processes in parallel; each spawning a thread
+	// pool per core only thrashes. Output frames are byte-identical.
 	methods := [][]string{
 		// M1
-		{ff, "-y", "-v", "error", "-i", v.Path,
+		{ff, "-y", "-v", "error", "-threads", "1", "-filter_threads", "1", "-i", v.Path,
 			"-vf", "fps=1,scale=320:-2", "-vframes", "4",
 			"-f", "image2pipe", "-vcodec", "mjpeg", "-"},
 		// M2
-		{ff, "-y", "-v", "error", "-ss", "1", "-i", v.Path,
+		{ff, "-y", "-v", "error", "-threads", "1", "-filter_threads", "1", "-ss", "1", "-i", v.Path,
 			"-vf", "scale=320:-2", "-vframes", "1",
 			"-f", "image2pipe", "-vcodec", "mjpeg", "-"},
 		// M3
-		{ff, "-y", "-v", "error", "-ss", "1", "-i", v.Path,
+		{ff, "-y", "-v", "error", "-threads", "1", "-filter_threads", "1", "-ss", "1", "-i", v.Path,
 			"-vframes", "1",
 			"-f", "image2pipe", "-vcodec", "png", "-"},
 		// M4
-		{ff, "-y", "-v", "error", "-ss", mid, "-i", v.Path,
+		{ff, "-y", "-v", "error", "-threads", "1", "-filter_threads", "1", "-ss", mid, "-i", v.Path,
 			"-vframes", "1",
 			"-f", "image2pipe", "-vcodec", "png", "-"},
 	}

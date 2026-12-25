@@ -9,8 +9,8 @@
   "info": {
     "companyName": "Jason Wu",
     "productName": "PV Duplicate Cleaner",
-    "productVersion": "3.1.6",
+    "productVersion": "3.2.0",
     "copyright": "Copyright (c) 2026 Jason Wu",
-    "comments": "PV Duplicate Cleaner v3.1 \u2014 Go + Wails native build"
+    "comments": "PV Duplicate Cleaner v3.2 \u2014 Go + Wails native build"
   }
 }

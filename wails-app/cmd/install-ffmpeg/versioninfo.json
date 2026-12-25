@@ -2,14 +2,14 @@
   "FixedFileInfo": {
     "FileVersion": {
       "Major": 3,
-      "Minor": 1,
-      "Patch": 6,
+      "Minor": 2,
+      "Patch": 0,
       "Build": 0
     },
     "ProductVersion": {
       "Major": 3,
-      "Minor": 1,
-      "Patch": 6,
+      "Minor": 2,
+      "Patch": 0,
       "Build": 0
     }
   },
@@ -17,12 +17,12 @@
     "Comments": "Downloads ffmpeg (gyan.dev / BtbN) for PV Duplicate Cleaner",
     "CompanyName": "Jason Wu",
     "FileDescription": "PV Duplicate Cleaner \u2014 ffmpeg installer",
-    "FileVersion": "3.1.6",
+    "FileVersion": "3.2.0",
     "InternalName": "install-ffmpeg",
     "LegalCopyright": "Copyright (c) 2026 Jason Wu",
     "OriginalFilename": "install-ffmpeg.exe",
     "ProductName": "PV Duplicate Cleaner",
-    "ProductVersion": "3.1.6"
+    "ProductVersion": "3.2.0"
   },
   "VarFileInfo": {
     "Translation": {
