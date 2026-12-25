@@ -116,7 +116,7 @@
 - `PV Duplicate Cleaner.exe`：主程式
 - `install-ffmpeg.exe`：ffmpeg 手動安裝備援（正常用 App 內自動安裝即可）
 - `README.md`：本檔（使用說明）
-- `design.md`：維護準則（開發者文件）
+- `design.md`：維護準則（開發者文件，僅在 GitHub repo，不含在發行套件）
 
 ---
 

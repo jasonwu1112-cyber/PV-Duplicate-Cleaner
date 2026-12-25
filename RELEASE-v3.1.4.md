@@ -14,7 +14,9 @@ Never deletes: candidates move to a review folder, every group keeps at least on
 
 ## Asset
 `PV-Duplicate-Cleaner-v3.1.4-plain.7z`
-SHA-256 `dd8fc7e07c68c3fb3e27c0f657820ae56a48a17577e6c3501d74d7135e369a79`
+SHA-256 `7a25f2b9353c4cd1ec79c3ad16313f3c332e6eac27ba47ba3348ba8ca86156c8`
 
+Package contents: `PV Duplicate Cleaner.exe`, `install-ffmpeg.exe`, `README.md`
+(design docs live in this repo only, not in the release package).
 Requires Windows 11 x86_64 + WebView2 runtime. ffmpeg auto-installs in-app
 (`install-ffmpeg.exe` is a standalone fallback).
