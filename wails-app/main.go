@@ -39,7 +39,7 @@ func main() {
 
 	// Create application with options
 	err := wails.Run(&options.App{
-		Title:     "PV Duplicate Cleaner v3.1.5 — By Jason Wu",
+		Title:     "PV Duplicate Cleaner v3.1.6 — By Jason Wu",
 		Width:     1280,
 		Height:    820,
 		MinWidth:  1100,

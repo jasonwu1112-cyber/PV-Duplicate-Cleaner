@@ -1,4 +1,4 @@
-// PV Duplicate Cleaner v3.1.5 — frontend (plain JS, no build step)
+// PV Duplicate Cleaner v3.1.6 — frontend (plain JS, no build step)
 // Talks to Go through the generated bindings in ./wailsjs/go/main/App.js
 // and receives scan events through ./wailsjs/runtime/runtime.js
 import * as App from './wailsjs/go/main/App.js';

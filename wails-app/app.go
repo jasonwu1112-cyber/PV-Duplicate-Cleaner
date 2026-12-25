@@ -1,4 +1,4 @@
-// PV Duplicate Cleaner v3.1.4 — Wails backend (Go).
+// PV Duplicate Cleaner v3.1.6 — Wails backend (Go).
 // Adapter between the frontend (frontend/main.js) and the pure-Go engine
 // (package engine). No temp files are written anywhere: thumbnails are
 // decoded/resized in memory and video frames come from ffmpeg image2pipe
@@ -530,14 +530,40 @@ func fileExists(path string) bool {
 // Folder dialog
 // ---------------------------------------------------------------------------
 
+// existingDirOrFallback returns dir if it exists, else walks up to the
+// nearest existing ancestor. If nothing exists (moved folder, removed
+// drive), falls back to the user's home directory, then "" (Wails then
+// uses its own default). v3.1.6: Wails errors out with "default directory
+// ... does not exist" and never shows the picker when DefaultDirectory
+// was moved/deleted, so every dialog must resolve through here first.
+func existingDirOrFallback(dir string) string {
+	for dir != "" {
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if fi, err := os.Stat(home); err == nil && fi.IsDir() {
+			return home
+		}
+	}
+	return ""
+}
+
 // SelectFolder opens the native directory picker; "" when cancelled.
+// Used for both the scan folder and protected folders.
 func (a *App) SelectFolder() (string, error) {
 	a.mu.Lock()
 	defDir := a.settings.Folder
 	a.mu.Unlock()
 	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
 		Title:            "選擇要掃描的資料夾",
-		DefaultDirectory: defDir,
+		DefaultDirectory: existingDirOrFallback(defDir),
 	})
 }
 
